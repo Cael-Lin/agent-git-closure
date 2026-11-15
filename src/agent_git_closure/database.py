@@ -9,7 +9,7 @@ from psycopg.rows import dict_row
 from agent_git_closure.config import Settings
 
 # 按版本顺序执行迁移；校验值阻止已有数据库误用不同的表结构。
-MIGRATIONS = ("001_issue_store.sql",)
+MIGRATIONS = ("001_issue_store.sql", "002_business_ids.sql")
 
 
 class DatabaseError(Exception):

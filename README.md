@@ -63,7 +63,7 @@ uv run agent-git-closure issues sync --repo owner/repo --full
 
 Webhook 接收创建、编辑、关闭和重开动作，快照、delivery 去重记录和同步请求在同一事务中提交后返回 202，补拉在后台按仓库合并执行。重复 delivery 不增加请求；失败保留旧进度与待处理请求，通过新事件、重启或手动同步重试。应用不运行定时轮询；最后一个事件丢失且没有后续事件时，需要手动同步或重启接收服务。同步只恢复当前快照，不能恢复完整事件历史；需要事件记录时在 GitHub 手动重投失败 delivery。
 
-项目表、迁移记录表和索引统一使用 `agc_` 前缀，仅保留 `001_issue_store.sql`，一次创建完整初始结构。当前开发环境通过明确授权的删库重建应用该结构，旧快照、delivery 和同步进度不会迁入；重建前应备份，重建后执行 `db migrate`，下一次同步从全量开始。`db migrate` 本身不删库。表名与重建说明见 [GitHub issue 接入](docs/GitHub%20issue%20接入.md)。
+项目表、迁移记录表、索引及约束统一使用 `agc_` 前缀。`001_issue_store.sql` 创建初始结构，`002_business_ids.sql` 为四张业务表增加自增 `id` 主键，原有业务联合键保留为唯一约束；迁移记录表仍以 `version` 为主键。升级前备份，在维护窗口执行 `db migrate`，已有快照、delivery 和同步进度保留。新库依次应用版本 1、2，已有版本 1 的库只应用版本 2；迁移失败整体回滚，不删库。表结构与升级步骤见 [GitHub issue 接入](docs/GitHub%20issue%20接入.md#数据库准备与升级)。
 
 ## 运行日志
 
