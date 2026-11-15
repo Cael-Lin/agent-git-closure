@@ -263,4 +263,4 @@ flowchart LR
 
 自动测试使用真实 PostgreSQL 的随机隔离 schema，覆盖全量与增量边界、分页中断、空结果、旧事件、并发锁、扫描期间新请求、进程重建、HTTP 事务确认、迁移和回滚。HTTP 与 GitHub API 使用可控替身，不在真实仓库创建问题或 webhook。真实端到端验证需受控仓库和 webhook 管理权限，分别检查存量、创建、编辑、关闭、停止服务后补拉及重复投递。
 
-官方参考：[issue 列表 API](https://docs.github.com/en/rest/issues/issues#list-repository-issues)、[webhook 最佳实践](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks)、[失败 delivery 恢复](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries)、[GitHub CLI 转发](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/using-the-github-cli-to-forward-webhooks-for-testing)。完整修复流程见[项目规划入口](plans/README.md)。
+官方参考：[issue 列表 API](https://docs.github.com/en/rest/issues/issues#list-repository-issues)、[webhook 最佳实践](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks)、[失败 delivery 恢复](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries)、[GitHub CLI 转发](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/using-the-github-cli-to-forward-webhooks-for-testing)。完整修复流程见[项目规划入口](plans/项目规划入口.md)。

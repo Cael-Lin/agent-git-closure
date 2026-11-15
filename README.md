@@ -2,7 +2,7 @@
 
 基于 Agno 构建的多仓库 issue 自动处理服务。目标是通过配置管理多个 GitHub、GitLab 仓库，接收 issue 创建、编辑、关闭和重开 webhook，在隔离容器内完成问题复现、开发修复、测试和独立评审，并在满足验收条件后推送分支，创建 draft PR/MR。
 
-当前支持 github.com issue 全量与增量同步，接收 `issues/opened`、`edited`、`closed`、`reopened` webhook，并在服务启动和收到新事件时后台补拉。官方 `gh-webhook` 扩展保持 WebSocket 连接，将事件转发到本地 HTTP 接收器；快照、delivery 去重记录和同步进度保存在 PostgreSQL。项目还提供显式数据库迁移、配置检查和无工具的 Agno Agent 示例。Issue 接入不调用模型，也不执行修复；应用不运行定时轮询。完整多平台仓库配置、GitLab 接入、容器执行、开发执行器、修复循环和自动发布仍处于规划阶段，具体设计见 [实施规划](docs/plans/README.md)。
+当前支持 github.com issue 全量与增量同步，接收 `issues/opened`、`edited`、`closed`、`reopened` webhook，并在服务启动和收到新事件时后台补拉。官方 `gh-webhook` 扩展保持 WebSocket 连接，将事件转发到本地 HTTP 接收器；快照、delivery 去重记录和同步进度保存在 PostgreSQL。项目还提供显式数据库迁移、配置检查和无工具的 Agno Agent 示例。Issue 接入不调用模型，也不执行修复；应用不运行定时轮询。完整多平台仓库配置、GitLab 接入、容器执行、开发执行器、修复循环和自动发布仍处于规划阶段，具体设计见 [实施规划](docs/plans/项目规划入口.md)。
 
 ## 目标能力
 
@@ -14,7 +14,7 @@
 - **可配置开发执行器**：使用全局默认执行器，允许目标仓库覆盖；通过适配器接入 pi、Codex CLI、Claude Code 等 coding agent，具体兼容性在实现时验证。
 - **可核查交付**：保存复现、测试和评审证据，创建 draft PR/MR 供维护者审查。创建 PR/MR 与 issue 最终解决分别记录。
 
-配置采用“全局默认值 + 仓库覆盖”，执行器配置档定义工具与模型，仓库配置定义运行镜像和验证命令。设计示例与继承规则见 [多仓库与执行器配置](docs/plans/repository-and-executor-configuration.md)；该示例尚不能由当前程序加载。
+配置采用“全局默认值 + 仓库覆盖”，执行器配置档定义工具与模型，仓库配置定义运行镜像和验证命令。设计示例与继承规则见 [多仓库与执行器配置](docs/plans/仓库执行配置.md)；该示例尚不能由当前程序加载。
 
 ## 本地启动
 
@@ -97,13 +97,13 @@ uv run ruff format --check .
 uv run python -m unittest discover -s tests -v
 ```
 
-依赖版本由 `uv.lock` 锁定。运行数据、凭据和虚拟环境不纳入版本控制。数据库测试使用真实 PostgreSQL 和随机隔离 schema，运行前需准备可连接的测试数据库及创建 schema 的权限；测试只清理自己创建的 schema。接入、同步与存储测试覆盖签名验证、跨仓库隔离、并发去重、事务确认、版本迁移、全量与增量边界、分页失败、空结果、扫描期间新请求和重启恢复，使用模拟事件与 API 替身，不写 GitHub。完整工作流测试范围和验收条件见 [实施阶段](docs/plans/implementation-roadmap.md)。
+依赖版本由 `uv.lock` 锁定。运行数据、凭据和虚拟环境不纳入版本控制。数据库测试使用真实 PostgreSQL 和随机隔离 schema，运行前需准备可连接的测试数据库及创建 schema 的权限；测试只清理自己创建的 schema。接入、同步与存储测试覆盖签名验证、跨仓库隔离、并发去重、事务确认、版本迁移、全量与增量边界、分页失败、空结果、扫描期间新请求和重启恢复，使用模拟事件与 API 替身，不写 GitHub。完整工作流测试范围和验收条件见 [实施阶段](docs/plans/项目实施路线.md)。
 
 ## 文档
 
 - [GitHub issue 接入](docs/GitHub%20issue%20接入.md)：PostgreSQL 准备与升级、全量与增量同步、WebSocket 转发、webhook 与失败恢复。
-- [规划入口](docs/plans/README.md)：阅读顺序与当前范围。
-- [架构规划](docs/plans/architecture.md)：多平台接入、Agno 编排、容器与执行器职责。
-- [多仓库与执行器配置](docs/plans/repository-and-executor-configuration.md)：默认值、仓库覆盖、执行器适配及配置示意。
-- [工作流与可靠性](docs/plans/workflow-and-reliability.md)：状态转换、测试与评审门禁、恢复和发布约束。
-- [实施阶段](docs/plans/implementation-roadmap.md)：交付顺序、验收条件和待定事项。
+- [规划入口](docs/plans/项目规划入口.md)：阅读顺序与当前范围。
+- [架构规划](docs/plans/系统架构规划.md)：多平台接入、Agno 编排、容器与执行器职责。
+- [多仓库与执行器配置](docs/plans/仓库执行配置.md)：默认值、仓库覆盖、执行器适配及配置示意。
+- [工作流与可靠性](docs/plans/流程可靠保障.md)：状态转换、测试与评审门禁、恢复和发布约束。
+- [实施阶段](docs/plans/项目实施路线.md)：交付顺序、验收条件和待定事项。
