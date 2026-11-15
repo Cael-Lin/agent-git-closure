@@ -1,33 +1,63 @@
 import argparse
 import json
+import logging
 from importlib.metadata import version
 
+import psycopg
 from pydantic import ValidationError
+from pydantic_settings import SettingsError
 
 from agent_git_closure.config import Settings
+from agent_git_closure.database import DatabaseError
+
+logger = logging.getLogger(__name__)
 
 
 def main() -> None:
+    # 解析 CLI 并展示中文结果，避免把连接凭据写入错误输出。
     parser = argparse.ArgumentParser(
         prog="agent-git-closure",
-        description="Agno 项目骨架：检查配置或手动运行问题规划示例。",
+        description="GitHub issue webhook 接入、数据库管理与 Agno 问题规划示例。",
     )
     parser.add_argument("--version", action="version", version=version("agent-git-closure"))
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("doctor", help="检查本地配置和 Agno 导入，不发送模型请求")
     demo = subparsers.add_parser("demo", help="发送模型请求，生成问题处理建议")
     demo.add_argument("prompt", help="问题描述；该命令不会操作 GitHub 或本地仓库")
+    issues = subparsers.add_parser("issues", help="同步、查看 GitHub issue 或接收 webhook")
+    issue_commands = issues.add_subparsers(dest="issue_command", required=True)
+    serve = issue_commands.add_parser("serve", help="接收签名 webhook，启动并后台补拉 issue")
+    serve.add_argument("--repo", action="append", help="owner/repo，可重复；覆盖环境配置")
+    serve.add_argument("--port", type=int, default=8000)
+    sync = issue_commands.add_parser("sync", help="首次全量或按独立进度增量同步 issue")
+    sync.add_argument("--repo", action="append", help="owner/repo，可重复；覆盖环境配置")
+    sync.add_argument("--full", action="store_true", help="忽略时间下限，复核全部当前快照")
+    listing = issue_commands.add_parser("list", help="查看 PostgreSQL 中保存的 issue 快照")
+    listing.add_argument("--limit", type=int, default=20)
+    database = subparsers.add_parser("db", help="显式迁移 PostgreSQL 表结构")
+    database_commands = database.add_subparsers(dest="database_command", required=True)
+    database_commands.add_parser("migrate", help="应用版本迁移，不删除或重建业务表")
     args = parser.parse_args()
 
     try:
         settings = Settings()
     except ValidationError as exc:
+        # 配置错误只展示字段和原因，不回显可能包含令牌或密码的输入值。
         messages = "; ".join(
             f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
             for error in exc.errors(include_input=False, include_url=False)
         )
         parser.error(messages)
+    except SettingsError:
+        parser.error("配置解析失败；AGC_GITHUB_REPOSITORIES 必须使用 JSON 数组")
 
+    run_command(parser, args, settings)
+
+
+def run_command(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, settings: Settings
+) -> None:
+    # 执行已校验的命令，机器可读结果输出到标准输出。
     if args.command == "doctor":
         from agno.agent import Agent
         from agno.workflow import Workflow
@@ -41,6 +71,7 @@ def main() -> None:
                     "model": settings.model,
                     "model_timeout_seconds": settings.model_timeout_seconds,
                     "openai_api_key_configured": settings.has_api_key,
+                    "database_backend": "PostgreSQL",
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -48,9 +79,132 @@ def main() -> None:
         )
         return
 
+    if args.command in {"issues", "db"}:
+        from agent_git_closure.github import GitHubError
+
+        try:
+            if args.command == "db":
+                run_database(args, settings)
+            else:
+                run_issues(parser, args, settings)
+        except KeyboardInterrupt:
+            logger.info("已停止当前操作")
+            raise SystemExit(130) from None
+        except psycopg.Error as exc:
+            # 驱动原始错误可能包含连接参数或问题正文，只展示错误类型和 SQLSTATE。
+            logger.error(
+                "数据库操作失败：类型=%s SQLSTATE=%s", type(exc).__name__, exc.sqlstate or "无"
+            )
+            parser.exit(
+                1,
+                f"数据库操作失败（{type(exc).__name__}，SQLSTATE={exc.sqlstate or '无'}）；"
+                "请检查 PostgreSQL 服务、连接配置与权限，并确认已执行 db migrate。\n",
+            )
+        except (DatabaseError, GitHubError, OSError) as exc:
+            logger.error(
+                "操作失败：%s", exc if not isinstance(exc, OSError) else type(exc).__name__
+            )
+            parser.exit(1, f"操作失败：{exc}\n")
+        except ValidationError:
+            logger.error("GitHub 响应字段格式无效")
+            parser.exit(1, "GitHub 响应字段格式无效。\n")
+        return
+
+    # 接入和数据库命令已在前面返回，只有 demo 才要求模型密钥并发起模型请求。
     if not settings.has_api_key:
         parser.error("请在环境变量或 .env 中配置 OPENAI_API_KEY。")
 
     from agent_git_closure.agents import build_demo_agent
 
     build_demo_agent(settings).print_response(args.prompt, stream=False)
+
+
+def run_database(args: argparse.Namespace, settings: Settings) -> None:
+    # 显式升级数据库，不在日常接入时隐式迁移。
+    from agent_git_closure.database import migrate_database
+
+    changed = migrate_database(settings)
+    logger.info("数据库迁移完成：应用版本=%s", changed)
+    print(json.dumps({"applied_versions": changed}, ensure_ascii=False))
+
+
+def run_issues(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, settings: Settings
+) -> None:
+    # 验证参数和数据库，再查询快照、执行补拉或运行本地接收器。
+    from agent_git_closure.github import GitHubClient, GitHubError
+    from agent_git_closure.issue_ingestion import create_webhook_server
+    from agent_git_closure.issue_store import IssueStore
+    from agent_git_closure.issue_sync import SyncWorker, sync_repository
+
+    if args.issue_command == "list":
+        if args.limit < 1:
+            parser.error("--limit 必须大于 0")
+    else:
+        try:
+            repositories = Settings.validate_repositories(
+                args.repo if args.repo is not None else settings.github_repositories
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        if not repositories:
+            parser.error("请使用 --repo owner/repo 或 AGC_GITHUB_REPOSITORIES 指定仓库")
+        if args.issue_command == "serve":
+            if not 1 <= args.port <= 65535:
+                parser.error("--port 必须介于 1 与 65535 之间")
+            if not settings.github_webhook_secret or not (
+                settings.github_webhook_secret.get_secret_value().strip()
+            ):
+                parser.error("接收 webhook 必须配置 AGC_GITHUB_WEBHOOK_SECRET")
+    # 数据库版本检查先于仓库 API 请求和端口监听，避免在不可落库时开始接收。
+    store = IssueStore(settings)
+    store.check_ready()
+    if args.issue_command == "list":
+        print(json.dumps(store.list_issues(args.limit), ensure_ascii=False, indent=2))
+        return
+    token = settings.github_token.get_secret_value().strip() if settings.github_token else None
+    client = GitHubClient(token=token, timeout=settings.github_timeout_seconds)
+    if args.issue_command == "sync":
+        successful = True
+        for name in repositories:
+            try:
+                repository = client.repository(name)
+                store.request_sync(repository)
+                result = sync_repository(client, store, repository, full=args.full)
+                successful = successful and result["status"] == "completed"
+            except (GitHubError, DatabaseError, psycopg.Error, ValidationError, OSError) as exc:
+                # 一个仓库失败不阻止其余仓库，驱动和校验错误不回显原始输入。
+                reason = (
+                    str(exc)
+                    if isinstance(exc, (GitHubError, DatabaseError))
+                    else type(exc).__name__
+                )
+                result = {"repository": name, "status": "failed", "error": reason}
+                logger.error("手动同步失败：仓库=%s 原因=%s", name, reason)
+                successful = False
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        if not successful:
+            raise SystemExit(1)
+        return
+    # 启动时把配置名称解析为稳定 ID，后续按 ID 判断回调是否来自已登记仓库。
+    registered = [client.repository(name) for name in repositories]
+    worker = SyncWorker(client, store, registered)
+    server = create_webhook_server(
+        store,
+        registered,
+        settings.github_webhook_secret.get_secret_value(),
+        args.port,
+        notify_sync=worker.notify,
+    )
+    with server:
+        worker.start()
+        try:
+            logger.info(
+                "正在接收 http://127.0.0.1:%s/webhooks/github 的 issue 事件，"
+                "后台正在补拉存量或增量快照；仓库=%s",
+                args.port,
+                repositories,
+            )
+            server.serve_forever()
+        finally:
+            worker.close()

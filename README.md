@@ -1,12 +1,12 @@
 # agent-git-closure
 
-基于 Agno 构建的多仓库 issue 自动处理服务。终极愿景是通过配置管理多个 GitHub、GitLab 目标仓库，接收 issue 创建 webhook 或主动轮询，在隔离容器内完成问题复现、开发修复、测试和独立评审，并在满足验收条件后推送分支，创建 GitHub PR 或 GitLab MR。
+基于 Agno 构建的多仓库 issue 自动处理服务。目标是通过配置管理多个 GitHub、GitLab 仓库，接收 issue 创建、编辑、关闭和重开 webhook，在隔离容器内完成问题复现、开发修复、测试和独立评审，并在满足验收条件后推送分支，创建 draft PR/MR。
 
-当前提供 Python 包、配置读取、命令行入口和无工具的 Agno Agent 示例。多仓库配置、GitHub/GitLab 接入、容器执行、开发执行器、修复循环和自动发布仍处于规划阶段，具体设计见 [实施规划](docs/plans/README.md)。
+当前支持 github.com issue 全量与增量同步，接收 `issues/opened`、`edited`、`closed`、`reopened` webhook，并在服务启动和收到新事件时后台补拉。官方 `gh-webhook` 扩展保持 WebSocket 连接，将事件转发到本地 HTTP 接收器；快照、delivery 去重记录和同步进度保存在 PostgreSQL。项目还提供显式数据库迁移、配置检查和无工具的 Agno Agent 示例。Issue 接入不调用模型，也不执行修复；应用不运行定时轮询。完整多平台仓库配置、GitLab 接入、容器执行、开发执行器、修复循环和自动发布仍处于规划阶段，具体设计见 [实施规划](docs/plans/README.md)。
 
 ## 目标能力
 
-目标仓库通过统一配置登记平台实例、仓库标识、目标分支、触发条件和测试要求。服务接收 issue 创建事件后，持久化任务并交由 Agno 工作流调度；轮询可用于不方便接收 webhook 的本地部署，也可用于事件补偿。
+规划中的目标仓库配置登记平台实例、仓库标识、目标分支、触发条件和测试要求。服务接收 issue 创建事件后，持久化任务并交由 Agno 工作流调度；当前接入只保存快照，尚无修复任务调度。
 
 - **多平台、多仓库**：同时管理 GitHub、GitLab 及自托管实例，通过平台适配器统一 issue、分支和 PR/MR 操作。
 - **复现与修复循环**：判断问题、复现故障、开发修复、运行检查、独立评审；有失败证据时继续修复，受轮次、时间和费用上限约束。
@@ -27,12 +27,40 @@ uv run agent-git-closure doctor
 
 `doctor` 输出项目版本、Agno 版本、组件导入结果及模型配置，不打印密钥，也不调用模型。未配置密钥时，`openai_api_key_configured` 为 `false`，仍可完成检查。也可以使用 `uv run python -m agent_git_closure doctor`。
 
+## 同步与接收 GitHub issue
+
+先准备本地 PostgreSQL，默认地址为 `127.0.0.1:5432`，默认数据库为 `agent_git_closure`。数据库和 schema 需提前存在，账号密码由部署配置提供；项目通过 Psycopg 3 的 binary 包访问数据库。在 `.env` 中配置仓库列表、webhook secret 和数据库连接，再显式迁移表结构：
+
+```bash
+cp -n .env.example .env
+# 编辑 .env，设置 AGC_GITHUB_REPOSITORIES、AGC_GITHUB_WEBHOOK_SECRET 和数据库配置。
+uv run agent-git-closure db migrate
+uv run agent-git-closure issues serve
+```
+
+`AGC_GITHUB_REPOSITORIES` 是 JSON 数组，例如 `["owner/repo", "org/another-repo"]`。不带 `--repo` 时，`serve` 会使用数组中的全部仓库；重复传入 `--repo` 可以临时指定仓库，并覆盖配置文件中的列表。私有仓库必须配置有读取权限的 `GITHUB_TOKEN` 或 `GH_TOKEN`，否则查询仓库时可能收到 404。服务启动后会先查询每个仓库，再为它们登记补拉请求并开始监听；首次全量读取所有状态的 issue，排除 PR，已有同步进度时执行增量。接收器默认监听 `127.0.0.1:8000/webhooks/github`，业务启动只检查数据库版本，不自动建表。
+
+通过官方 `gh webhook forward` 转发事件，安装、签名配置和运行步骤见 [GitHub issue 接入](docs/GitHub%20issue%20接入.md)。可在另一终端手动同步并查询快照：
+
+```bash
+uv run agent-git-closure issues sync --repo owner/repo
+uv run agent-git-closure issues list --limit 20
+# 强制全量复核当前仍可访问的 issue。
+uv run agent-git-closure issues sync --repo owner/repo --full
+```
+
+`sync` 的 `--repo` 可重复，覆盖环境配置中的仓库列表，不要求 webhook secret 或模型凭据。各仓库独立保存完整扫描的进度，增量默认重叠 120 秒，通过 `AGC_ISSUE_SYNC_OVERLAP_SECONDS` 调整；全部分页成功后才推进进度，旧页面不会覆盖较新的快照。
+
+Webhook 接收创建、编辑、关闭和重开动作，快照、delivery 去重记录和同步请求在同一事务中提交后返回 202，补拉在后台按仓库合并执行。重复 delivery 不增加请求；失败保留旧进度与待处理请求，通过新事件、重启或手动同步重试。应用不运行定时轮询；最后一个事件丢失且没有后续事件时，需要手动同步或重启接收服务。同步只恢复当前快照，不能恢复完整事件历史；需要事件记录时在 GitHub 手动重投失败 delivery。
+
+项目表、迁移记录表和索引统一使用 `agc_` 前缀，仅保留 `001_issue_store.sql`，一次创建完整初始结构。当前开发环境通过明确授权的删库重建应用该结构，旧快照、delivery 和同步进度不会迁入；重建前应备份，重建后执行 `db migrate`，下一次同步从全量开始。`db migrate` 本身不删库。表名与重建说明见 [GitHub issue 接入](docs/GitHub%20issue%20接入.md)。
+
 ## 手动运行 Agent 示例
 
 复制配置示例，并在 `.env` 中填写自己的 `OPENAI_API_KEY`。进程环境变量优先于 `.env`；文件路径相对于命令的工作目录。模型需在所用账号中可用。
 
 ```bash
-cp .env.example .env
+cp -n .env.example .env
 # 编辑 .env，填写凭据并按需修改模型。
 uv run agent-git-closure demo "登录接口偶发返回 500，请整理需要补充的信息和验收条件。"
 ```
@@ -50,12 +78,14 @@ uv run agent-git-closure demo "登录接口偶发返回 500，请整理需要补
 ```bash
 uv run ruff check .
 uv run ruff format --check .
+uv run python -m unittest discover -s tests -v
 ```
 
-依赖版本由 `uv.lock` 锁定。运行数据、凭据和虚拟环境不纳入版本控制。初始化阶段没有业务工作流测试；后续测试范围和验收条件见 [实施阶段](docs/plans/implementation-roadmap.md)。
+依赖版本由 `uv.lock` 锁定。运行数据、凭据和虚拟环境不纳入版本控制。数据库测试使用真实 PostgreSQL 和随机隔离 schema，运行前需准备可连接的测试数据库及创建 schema 的权限；测试只清理自己创建的 schema。接入、同步与存储测试覆盖签名验证、跨仓库隔离、并发去重、事务确认、版本迁移、全量与增量边界、分页失败、空结果、扫描期间新请求和重启恢复，使用模拟事件与 API 替身，不写 GitHub。完整工作流测试范围和验收条件见 [实施阶段](docs/plans/implementation-roadmap.md)。
 
 ## 文档
 
+- [GitHub issue 接入](docs/GitHub%20issue%20接入.md)：PostgreSQL 准备与升级、全量与增量同步、WebSocket 转发、webhook 与失败恢复。
 - [规划入口](docs/plans/README.md)：阅读顺序与当前范围。
 - [架构规划](docs/plans/architecture.md)：多平台接入、Agno 编排、容器与执行器职责。
 - [多仓库与执行器配置](docs/plans/repository-and-executor-configuration.md)：默认值、仓库覆盖、执行器适配及配置示意。
