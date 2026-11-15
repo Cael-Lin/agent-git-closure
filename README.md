@@ -40,7 +40,17 @@ uv run agent-git-closure issues serve
 
 `AGC_GITHUB_REPOSITORIES` 是 JSON 数组，例如 `["owner/repo", "org/another-repo"]`。不带 `--repo` 时，`serve` 会使用数组中的全部仓库；重复传入 `--repo` 可以临时指定仓库，并覆盖配置文件中的列表。私有仓库必须配置有读取权限的 `GITHUB_TOKEN` 或 `GH_TOKEN`，否则查询仓库时可能收到 404。服务启动后会先查询每个仓库，再为它们登记补拉请求并开始监听；首次全量读取所有状态的 issue，排除 PR，已有同步进度时执行增量。接收器默认监听 `127.0.0.1:8000/webhooks/github`，业务启动只检查数据库版本，不自动建表。
 
-通过官方 `gh webhook forward` 转发事件，安装、签名配置和运行步骤见 [GitHub issue 接入](docs/GitHub%20issue%20接入.md)。可在另一终端手动同步并查询快照：
+另开终端安装官方 `gh-webhook` 扩展，再通过项目命令转发 GitHub 事件。命令读取同一份 `.env` 中的 `AGC_GITHUB_WEBHOOK_SECRET`，启动官方扩展并收集日志；转发账号需要仓库 webhook 管理权限：
+
+```bash
+gh auth login
+gh extension install cli/gh-webhook
+uv run agent-git-closure issues forward --repo owner/repo
+# 接收器使用其他端口时，两端端口需一致。
+# uv run agent-git-closure issues forward --repo owner/repo --port 8001
+```
+
+`forward` 每次只接受一个仓库；配置数组恰好有一个仓库时可以省略 `--repo`，多个仓库需分别运行转发命令。接收器和转发进程必须同时运行。转发进程退出时，命令转交其退出码；Ctrl+C 会终止该命令创建的子进程。也可直接运行原始 `gh webhook forward`，但需要自行传入 secret，且不会自动写入项目日志。完整步骤、原始命令示例、token 权限和失败处理见 [GitHub issue 接入](docs/GitHub%20issue%20接入.md)。可在另一终端手动同步并查询快照：
 
 ```bash
 uv run agent-git-closure issues sync --repo owner/repo
@@ -54,6 +64,12 @@ uv run agent-git-closure issues sync --repo owner/repo --full
 Webhook 接收创建、编辑、关闭和重开动作，快照、delivery 去重记录和同步请求在同一事务中提交后返回 202，补拉在后台按仓库合并执行。重复 delivery 不增加请求；失败保留旧进度与待处理请求，通过新事件、重启或手动同步重试。应用不运行定时轮询；最后一个事件丢失且没有后续事件时，需要手动同步或重启接收服务。同步只恢复当前快照，不能恢复完整事件历史；需要事件记录时在 GitHub 手动重投失败 delivery。
 
 项目表、迁移记录表和索引统一使用 `agc_` 前缀，仅保留 `001_issue_store.sql`，一次创建完整初始结构。当前开发环境通过明确授权的删库重建应用该结构，旧快照、delivery 和同步进度不会迁入；重建前应备份，重建后执行 `db migrate`，下一次同步从全量开始。`db migrate` 本身不删库。表名与重建说明见 [GitHub issue 接入](docs/GitHub%20issue%20接入.md)。
+
+## 运行日志
+
+CLI 使用标准库 `logging`，默认在命令工作目录下创建 `logs/`，可用 `AGC_LOG_DIRECTORY` 指定其他目录。应用日志写入 `app_yyyy_mm_dd.log`；`issues forward` 收集官方扩展的标准输出和错误输出，写入 `gh_webhook_yyyy_mm_dd.log`。每条日志按宿主机本地日期选择文件，跨天自动换文件，同日追加，保留旧日志，同时输出到 stderr。
+
+官方扩展带 `--url` 时不输出逐条成功事件，逐事件接收结果查看应用日志。已在运行的接收服务和原始 `gh` 转发进程不会自动获得新日志；需要用户重启接收服务，并改用 `issues forward` 启动转发。日志格式、脱敏与失败处理见 [运行日志设计与使用](docs/GitHub%20issue%20接入.md#运行日志设计与使用)。
 
 ## 手动运行 Agent 示例
 

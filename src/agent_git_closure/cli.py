@@ -9,6 +9,7 @@ from pydantic_settings import SettingsError
 
 from agent_git_closure.config import Settings
 from agent_git_closure.database import DatabaseError
+from agent_git_closure.runtime_logging import runtime_logging
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,9 @@ def main() -> None:
     serve = issue_commands.add_parser("serve", help="接收签名 webhook，启动并后台补拉 issue")
     serve.add_argument("--repo", action="append", help="owner/repo，可重复；覆盖环境配置")
     serve.add_argument("--port", type=int, default=8000)
+    forward = issue_commands.add_parser("forward", help="转发单仓库 webhook 并按天保存扩展日志")
+    forward.add_argument("--repo", help="owner/repo；未指定时配置中必须只有一个仓库")
+    forward.add_argument("--port", type=int, default=8000)
     sync = issue_commands.add_parser("sync", help="首次全量或按独立进度增量同步 issue")
     sync.add_argument("--repo", action="append", help="owner/repo，可重复；覆盖环境配置")
     sync.add_argument("--full", action="store_true", help="忽略时间下限，复核全部当前快照")
@@ -51,13 +55,40 @@ def main() -> None:
     except SettingsError:
         parser.error("配置解析失败；AGC_GITHUB_REPOSITORIES 必须使用 JSON 数组")
 
-    run_command(parser, args, settings)
+    try:
+        with runtime_logging(settings):
+            command = " ".join(
+                str(value)
+                for value in (
+                    args.command,
+                    getattr(args, "issue_command", None),
+                    getattr(args, "database_command", None),
+                )
+                if value
+            )
+            logger.info("命令开始：%s", command)
+            try:
+                run_command(parser, args, settings)
+            except BaseException as exc:
+                # 不记录完整参数或异常正文，避免 prompt、token 和数据库信息进入日志。
+                code = exc.code if isinstance(exc, SystemExit) else type(exc).__name__
+                level = (
+                    logging.INFO
+                    if code == 130 or isinstance(exc, KeyboardInterrupt)
+                    else logging.ERROR
+                )
+                logger.log(level, "命令结束：%s 退出状态=%s", command, code)
+                raise
+            else:
+                logger.info("命令完成：%s", command)
+    except OSError:
+        parser.exit(1, "运行失败；请检查日志目录是否可写，以及所需程序是否可用。\n")
 
 
 def run_command(
     parser: argparse.ArgumentParser, args: argparse.Namespace, settings: Settings
 ) -> None:
-    # 执行已校验的命令，机器可读结果输出到标准输出。
+    # 在统一日志上下文中执行命令，机器可读结果继续输出到标准输出。
     if args.command == "doctor":
         from agno.agent import Agent
         from agno.workflow import Workflow
@@ -137,6 +168,27 @@ def run_issues(
     from agent_git_closure.issue_store import IssueStore
     from agent_git_closure.issue_sync import SyncWorker, sync_repository
 
+    if args.issue_command == "forward":
+        from agent_git_closure.webhook_forward import forward_webhooks
+
+        try:
+            names = Settings.validate_repositories(
+                [args.repo] if args.repo is not None else settings.github_repositories
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        if len(names) != 1:
+            parser.error("每个转发进程需要一个仓库；请使用 --repo owner/repo 指定")
+        if not 1 <= args.port <= 65535:
+            parser.error("--port 必须介于 1 与 65535 之间")
+        if not settings.github_webhook_secret or not (
+            settings.github_webhook_secret.get_secret_value().strip()
+        ):
+            parser.error("转发 webhook 必须配置 AGC_GITHUB_WEBHOOK_SECRET")
+        code = forward_webhooks(settings, names[0], args.port)
+        if code:
+            raise SystemExit(code)
+        return
     if args.issue_command == "list":
         if args.limit < 1:
             parser.error("--limit 必须大于 0")
