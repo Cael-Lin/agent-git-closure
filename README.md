@@ -65,11 +65,9 @@ Webhook 接收创建、编辑、关闭和重开动作，快照、delivery 去重
 
 项目表、迁移记录表、索引及约束统一使用 `agc_` 前缀。`001_issue_store.sql` 创建初始结构，`002_business_ids.sql` 为四张业务表增加自增 `id` 主键，原有业务联合键保留为唯一约束；迁移记录表仍以 `version` 为主键。升级前备份，在维护窗口执行 `db migrate`，已有快照、delivery 和同步进度保留。新库依次应用版本 1、2，已有版本 1 的库只应用版本 2；迁移失败整体回滚，不删库。表结构与升级步骤见 [GitHub issue 接入](docs/GitHub%20issue%20接入.md#数据库准备与升级)。
 
-## 运行日志
+## 运行日志说明
 
-CLI 使用标准库 `logging`，默认在命令工作目录下创建 `logs/`，可用 `AGC_LOG_DIRECTORY` 指定其他目录。应用日志写入 `app_yyyy_mm_dd.log`；`issues forward` 收集官方扩展的标准输出和错误输出，写入 `gh_webhook_yyyy_mm_dd.log`。每条日志按宿主机本地日期选择文件，跨天自动换文件，同日追加，保留旧日志，同时输出到 stderr。
-
-官方扩展带 `--url` 时不输出逐条成功事件，逐事件接收结果查看应用日志。已在运行的接收服务和原始 `gh` 转发进程不会自动获得新日志；需要用户重启接收服务，并改用 `issues forward` 启动转发。日志格式、脱敏与失败处理见 [运行日志设计与使用](docs/GitHub%20issue%20接入.md#运行日志设计与使用)。
+应用日志与 `issues forward` 收集的转发日志默认按天写入 `logs/`，同时输出到终端。目录配置、文件命名、查看命令、模块职责、脱敏和排障见 [运行日志说明](docs/运行日志说明.md)。
 
 ## 手动运行 Agent 示例
 
@@ -102,6 +100,7 @@ uv run python -m unittest discover -s tests -v
 ## 文档
 
 - [GitHub issue 接入](docs/GitHub%20issue%20接入.md)：PostgreSQL 准备与升级、全量与增量同步、WebSocket 转发、webhook 与失败恢复。
+- [运行日志说明](docs/运行日志说明.md)：应用与转发日志、目录配置、按天分文件、查看方式、脱敏与排障。
 - [规划入口](docs/plans/项目规划入口.md)：阅读顺序与当前范围。
 - [架构规划](docs/plans/系统架构规划.md)：多平台接入、Agno 编排、容器与执行器职责。
 - [多仓库与执行器配置](docs/plans/仓库执行配置.md)：默认值、仓库覆盖、执行器适配及配置示意。

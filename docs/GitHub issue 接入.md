@@ -188,44 +188,11 @@ gh webhook forward --repo owner/private-repo --events issues \
   --secret "$AGC_GITHUB_WEBHOOK_SECRET"
 ```
 
-原始命令不会自动写入项目日志文件。官方扩展带 `--url` 时不输出逐条成功事件，逐事件结果查看 `app_yyyy_mm_dd.log`。已有进程不会自动加载日志实现；需要用户重启接收服务，并用 `issues forward` 重新启动转发，详见[运行日志设计与使用](#运行日志设计与使用)。
+原始命令不会自动写入项目日志文件。官方扩展带 `--url` 时不输出逐条成功事件，逐事件结果查看应用日志。文件位置、查看命令和重启要求见[运行日志说明](运行日志说明.md)。
 
 接收 `issues/opened`、`edited`、`closed`、`reopened`；`ping`、其他事件、未处理的 action 和 PR 返回 200 后忽略。请求正文长度须在 1 字节到 2 MiB 之间，读取超时 10 秒，不接受 `Transfer-Encoding`。接收顺序：限制正文 → 对原始字节 HMAC-SHA256 验签 → 校验 delivery、事件动作、可信仓库 ID 和 issue → 同一事务保存快照、去重记录、同步请求 → 提交 → 唤醒后台线程并返回 202。回调不请求 GitHub 列表 API。
 
 数据库唯一约束处理重复及并发投递，旧快照不能覆盖新快照。重复 delivery 返回 202，不再增加同步请求。后台按仓库合并已积累的请求；扫描期间收到新事件时，再执行下一次补拉，不把它误记为已完成。同一仓库已有扫描时，后台约 1 秒后重试，请求不会丢失。后台失败保留请求和旧进度，输出脱敏错误；下一次事件、重启或手动同步可以重试，不在故障期间无限请求 GitHub。
-
-## 运行日志设计与使用
-
-### 目标和文件职责
-
-CLI 通过标准库 `logging` 同时输出终端和本地文件。默认目录为工作目录下的 `logs/`，可用 `AGC_LOG_DIRECTORY` 修改。应用写 `app_yyyy_mm_dd.log`；通过 `issues forward` 启动的官方扩展写 `gh_webhook_yyyy_mm_dd.log`。日期按宿主机本地时间，在每条日志写入时决定，跨天后的第一条日志自动进入新文件；旧文件保留，不自动清理。日志目录加入 Git 忽略规则。
-
-`runtime_logging.py` 负责日志格式、按天分文件、已配置密钥脱敏及处理器释放；`webhook_forward.py` 负责启动官方扩展、收集标准输出与错误输出、转交退出码和清理子进程。CLI 增加 `issues forward --repo owner/repo --port 8000`，每次转发一个仓库，读取应用同一份 `.env` 中的 secret。扩展仍负责创建开发 webhook 和维持 WebSocket，包装命令不另建代理，也不增加定时轮询。
-
-```mermaid
-flowchart LR
-    CLI[CLI 命令与后台同步] --> App[应用日志]
-    HTTP[接收器状态与保存结果] --> App
-    Forward[issues forward] --> GH[gh webhook forward 子进程]
-    GH --> Output[收集标准输出和错误输出]
-    Output --> GHLog[转发日志]
-    App --> AppFile[logs/app_yyyy_mm_dd.log]
-    GHLog --> GHFile[logs/gh_webhook_yyyy_mm_dd.log]
-    App --> Terminal[终端]
-    GHLog --> Terminal
-```
-
-### 执行顺序和边界
-
-解析配置后初始化日志；记录命令开始、完成或失败。接收器只记录固定响应说明、已校验仓库、issue 编号、action 和处理状态；快照与去重记录提交后才记录保存成功。后台同步记录开始、完成数量及脱敏失败原因，不打印 issue 正文、请求头、签名、连接串或子进程完整启动参数。记录日志不改变事务、重投与同步进度规则。
-
-转发命令先校验单个仓库、端口和 secret，再以参数数组启动 `gh webhook forward`，合并收集输出，追加转发进程的启动和退出记录。官方扩展带 `--url` 时不输出逐条成功事件，接收结果应查应用日志；只运行原始 `gh webhook forward` 不会自动写入本项目日志文件。Ctrl+C 时终止包装命令创建的子进程，限时等待，超时则强制结束；不停止用户另行启动的转发进程，也不额外删除远端 webhook。扩展未安装、无法启动或异常退出时明确报错，不静默切换工具。
-
-每个进程独立管理处理器，同日多进程追加同名文件；不共享轮转重命名状态。文件用 UTF-8，单条日志写完关闭文件，退出释放处理器。目录不可创建或文件不可写时命令失败，不能声称日志已保存。已配置的 token、webhook secret、数据库密码和模型密钥在写入文件与终端前替换；不收集外部正文。日志是运行记录，不代替数据库中的可靠投递台账。此功能不改变数据库、迁移或已有快照。
-
-### 验证
-
-使用临时目录验证文件命名、午夜切换、同日追加、终端输出与密钥脱敏；用子进程替身验证输出收集、非零退出码和取消清理，不在测试中注册真实 webhook。真实 PostgreSQL 隔离 schema 测试验证成功、重复及失败回调日志与提交结果一致。真实转发验证需要用户主动运行包装命令及目标仓库管理权限，已有进程需要手动重启才能加载日志实现。
 
 ## 配置参考
 
@@ -233,7 +200,7 @@ flowchart LR
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `AGC_LOG_DIRECTORY` | `logs` | 运行日志目录，相对路径从命令工作目录起算；按本地日期分文件并保留旧日志，同时输出到 stderr |
+| `AGC_LOG_DIRECTORY` | `logs` | 日志目录，路径规则、文件命名与查看方式见[运行日志说明](运行日志说明.md#目录与文件) |
 | `AGC_GITHUB_REPOSITORIES` | `[]` | `owner/repo` JSON 数组；`serve/sync` 未传 `--repo` 时使用全部配置，传入时覆盖配置；`forward` 仅在数组恰有一个仓库时可省略 `--repo` |
 | `GITHUB_TOKEN` / `GH_TOKEN` | 未设置 | API token，优先 `GITHUB_TOKEN`；私有仓库需元数据与 Issues 读取权限 |
 | `AGC_GITHUB_TIMEOUT_SECONDS` | `30` | 有限正数，单次 HTTP 请求超时 |
@@ -252,7 +219,7 @@ flowchart LR
 ## 失败处理与验证
 
 - 仓库为空、路径无效、`serve/forward` 缺 secret 或端口无效：启动前报用法错误。`forward` 未指定 `--repo` 且配置数组不是单个仓库时，也需明确指定仓库。
-- 日志目录不可创建或文件不可写时，命令失败；检查 `AGC_LOG_DIRECTORY` 与目录权限。`gh-webhook` 未安装、子进程无法启动或异常退出时，包装命令明确报错，退出码非零。
+- 日志不可写、找不到文件、转发静默或子进程异常退出时，按[日志常见问题](运行日志说明.md#常见问题)排查；日志写入或转发进程失败会使命令退出非零。
 - 数据库不可达、迁移缺失或 checksum 不符：明确失败，不回退 SQLite 或隐式建表。
 - GitHub 返回 401/404 时，先核对仓库路径和 token；私有仓库常见原因是 token 未配置、没有该仓库的访问权，或缺少元数据/Issues 读取权限。返回 403/429 时检查权限和限流提示。请求失败不推进同步进度，手动命令退出非零。
 - 路径不是 `/webhooks/github` 返回 404；`Content-Length` 无效、使用 `Transfer-Encoding`、正文不完整返回 400；缺少 `Content-Length`、正文为空或超过 2 MiB 返回 413；读取超时返回 408。
