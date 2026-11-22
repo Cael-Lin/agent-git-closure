@@ -11,15 +11,17 @@ from urllib.parse import parse_qs, urlsplit
 
 import psycopg
 from pydantic import SecretStr
-from test_issue_ingestion import PostgresTestCase, issue_payload
 
-from agent_git_closure.cli import main
-from agent_git_closure.config import Settings
-from agent_git_closure.database import connect_database, migrate_database, migration_sources
-from agent_git_closure.github import GitHubClient, GitHubError, Issue, Repository
-from agent_git_closure.issue_ingestion import create_webhook_server
-from agent_git_closure.issue_store import IssueStore
-from agent_git_closure.issue_sync import SyncWorker, sync_repository
+from agent_git_closure.app.cli import main
+from agent_git_closure.app.settings import Settings
+from agent_git_closure.db.connection import connect_database
+from agent_git_closure.db.issue_store import IssueStore
+from agent_git_closure.db.migrate import migrate_database, migration_sources
+from agent_git_closure.integrations.github.client import GitHubClient, GitHubError
+from agent_git_closure.integrations.github.models import Issue, Repository
+from agent_git_closure.integrations.github.webhooks import create_webhook_server
+from agent_git_closure.services.issue_sync import SyncWorker, sync_repository
+from tests.support import PostgresTestCase, issue_payload
 
 
 class IssuePagesTests(unittest.TestCase):
@@ -339,7 +341,7 @@ class MigrationTests(PostgresTestCase):
         settings = self.new_schema()
         version, source, _ = migration_sources()[0]
         broken = [(version, source + "\nINVALID SQL", "broken")]
-        with patch("agent_git_closure.database.migration_sources", return_value=broken):
+        with patch("agent_git_closure.db.migrate.migration_sources", return_value=broken):
             with self.assertRaises(psycopg.errors.SyntaxError):
                 migrate_database(settings)
         with connect_database(settings) as connection:
@@ -477,7 +479,7 @@ class WorkerTests(PostgresTestCase):
         client.issue_pages.side_effect = pages
         with (
             patch.object(self.store, "finish_sync", side_effect=finish),
-            self.assertLogs("agent_git_closure.issue_sync", level="INFO") as errors,
+            self.assertLogs("agent_git_closure.services.issue_sync", level="INFO") as errors,
         ):
             worker = self.start_worker(client, [self.repository, other])
             self.assertTrue(healthy_finished.wait(5), "其他仓库被失败阻塞")
@@ -529,8 +531,8 @@ class SyncCliTests(PostgresTestCase):
                     other.full_name,
                 ],
             ),
-            patch("agent_git_closure.cli.Settings", wraps=Settings, return_value=settings),
-            patch("agent_git_closure.github.GitHubClient", return_value=client),
+            patch("agent_git_closure.app.cli.Settings", wraps=Settings, return_value=settings),
+            patch("agent_git_closure.integrations.github.client.GitHubClient", return_value=client),
             patch("sys.stdout", new_callable=io.StringIO) as output,
         ):
             main()
@@ -564,8 +566,8 @@ class SyncCliTests(PostgresTestCase):
                     other.full_name,
                 ],
             ),
-            patch("agent_git_closure.cli.Settings", wraps=Settings, return_value=self.settings),
-            patch("agent_git_closure.github.GitHubClient", return_value=client),
+            patch("agent_git_closure.app.cli.Settings", wraps=Settings, return_value=self.settings),
+            patch("agent_git_closure.integrations.github.client.GitHubClient", return_value=client),
             patch("sys.stdout", new_callable=io.StringIO) as output,
         ):
             with self.assertRaises(SystemExit) as caught:
@@ -607,12 +609,13 @@ class SyncCliTests(PostgresTestCase):
                 "sys.argv",
                 ["agent-git-closure", "issues", "serve", "--repo", self.repository.full_name],
             ),
-            patch("agent_git_closure.cli.Settings", wraps=Settings, return_value=settings),
-            patch("agent_git_closure.github.GitHubClient", return_value=client),
+            patch("agent_git_closure.app.cli.Settings", wraps=Settings, return_value=settings),
+            patch("agent_git_closure.integrations.github.client.GitHubClient", return_value=client),
             patch(
-                "agent_git_closure.issue_ingestion.create_webhook_server", return_value=server
+                "agent_git_closure.integrations.github.webhooks.create_webhook_server",
+                return_value=server,
             ) as factory,
-            patch("agent_git_closure.issue_store.IssueStore", return_value=self.store),
+            patch("agent_git_closure.db.issue_store.IssueStore", return_value=self.store),
             patch.object(self.store, "finish_sync", side_effect=finish),
             patch("sys.stdout", new_callable=io.StringIO),
             patch("sys.stderr", new_callable=io.StringIO),

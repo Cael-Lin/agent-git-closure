@@ -7,9 +7,9 @@ import psycopg
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
 
-from agent_git_closure.config import Settings
-from agent_git_closure.database import DatabaseError
-from agent_git_closure.runtime_logging import runtime_logging
+from agent_git_closure.app.logging import runtime_logging
+from agent_git_closure.app.settings import Settings
+from agent_git_closure.db.connection import DatabaseError
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +111,7 @@ def run_command(
         return
 
     if args.command in {"issues", "db"}:
-        from agent_git_closure.github import GitHubError
+        from agent_git_closure.integrations.github.client import GitHubError
 
         try:
             if args.command == "db":
@@ -145,14 +145,14 @@ def run_command(
     if not settings.has_api_key:
         parser.error("请在环境变量或 .env 中配置 OPENAI_API_KEY。")
 
-    from agent_git_closure.agents import build_demo_agent
+    from agent_git_closure.agents.demo import build_demo_agent
 
     build_demo_agent(settings).print_response(args.prompt, stream=False)
 
 
 def run_database(args: argparse.Namespace, settings: Settings) -> None:
     # 显式升级数据库，不在日常接入时隐式迁移。
-    from agent_git_closure.database import migrate_database
+    from agent_git_closure.db.migrate import migrate_database
 
     changed = migrate_database(settings)
     logger.info("数据库迁移完成：应用版本=%s", changed)
@@ -163,13 +163,13 @@ def run_issues(
     parser: argparse.ArgumentParser, args: argparse.Namespace, settings: Settings
 ) -> None:
     # 验证参数和数据库，再查询快照、执行补拉或运行本地接收器。
-    from agent_git_closure.github import GitHubClient, GitHubError
-    from agent_git_closure.issue_ingestion import create_webhook_server
-    from agent_git_closure.issue_store import IssueStore
-    from agent_git_closure.issue_sync import SyncWorker, sync_repository
+    from agent_git_closure.db.issue_store import IssueStore
+    from agent_git_closure.integrations.github.client import GitHubClient, GitHubError
+    from agent_git_closure.integrations.github.webhooks import create_webhook_server
+    from agent_git_closure.services.issue_sync import SyncWorker, sync_repository
 
     if args.issue_command == "forward":
-        from agent_git_closure.webhook_forward import forward_webhooks
+        from agent_git_closure.integrations.github.forwarding import forward_webhooks
 
         try:
             names = Settings.validate_repositories(

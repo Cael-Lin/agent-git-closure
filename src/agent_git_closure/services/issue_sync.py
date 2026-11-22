@@ -5,9 +5,10 @@ from datetime import timedelta
 import psycopg
 from pydantic import ValidationError
 
-from agent_git_closure.database import DatabaseError
-from agent_git_closure.github import GitHubClient, GitHubError, Repository
-from agent_git_closure.issue_store import IssueStore
+from agent_git_closure.db.connection import DatabaseError
+from agent_git_closure.db.issue_store import IssueStore
+from agent_git_closure.integrations.github.client import GitHubClient, GitHubError
+from agent_git_closure.integrations.github.models import Repository
 
 logger = logging.getLogger(__name__)
 

@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from agent_git_closure.config import Settings
+from agent_git_closure.app.settings import Settings
 
 
 class SafeFormatter(logging.Formatter):

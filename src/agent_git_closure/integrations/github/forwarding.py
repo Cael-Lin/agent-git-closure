@@ -3,7 +3,7 @@ import os
 import signal
 import subprocess
 
-from agent_git_closure.config import Settings
+from agent_git_closure.app.settings import Settings
 
 logger = logging.getLogger("agent_git_closure.forward")
 

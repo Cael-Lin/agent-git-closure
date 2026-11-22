@@ -1,50 +1,18 @@
 import hashlib
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
 from importlib.resources import files
 
 import psycopg
-from psycopg.rows import dict_row
 
-from agent_git_closure.config import Settings
+from agent_git_closure.app.settings import Settings
+from agent_git_closure.db.connection import DatabaseError, connect_database
 
 # 按版本顺序执行迁移；校验值阻止已有数据库误用不同的表结构。
 MIGRATIONS = ("001_issue_store.sql", "002_business_ids.sql")
 
 
-class DatabaseError(Exception):
-    # 表示可以安全展示的数据库配置或版本错误。
-    pass
-
-
-@contextmanager
-def connect_database(settings: Settings) -> Iterator[psycopg.Connection]:
-    # 创建单次事务连接，正常退出时提交，异常时回滚，最后关闭连接。
-    password = settings.database_password
-    with closing(
-        psycopg.connect(
-            host=settings.database_host,
-            port=settings.database_port,
-            dbname=settings.database_name,
-            user=settings.database_user or None,
-            password=password.get_secret_value() if password else None,
-            connect_timeout=settings.database_connect_timeout_seconds,
-            options=(
-                f"-c search_path={settings.database_schema} -c timezone=UTC "
-                f"-c statement_timeout={settings.database_statement_timeout_ms} "
-                f"-c lock_timeout={settings.database_lock_timeout_ms}"
-            ),
-            row_factory=dict_row,
-        )
-    ) as connection:
-        # 驱动提交失败时可能跳过自身关闭逻辑，外层仍须释放连接。
-        with connection:
-            yield connection
-
-
 def migration_sources() -> list[tuple[int, str, str]]:
     # 读取随包分发的版本 SQL 及其校验值。
-    directory = files("agent_git_closure").joinpath("migrations")
+    directory = files("agent_git_closure.db").joinpath("migrations")
     result = []
     for version, name in enumerate(MIGRATIONS, start=1):
         source = directory.joinpath(name).read_text(encoding="utf-8")

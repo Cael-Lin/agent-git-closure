@@ -5,11 +5,12 @@ from unittest.mock import patch
 
 import psycopg
 from psycopg import sql
-from test_issue_ingestion import PostgresTestCase, issue_payload
 
-from agent_git_closure.database import connect_database, migrate_database, migration_sources
-from agent_git_closure.github import Issue, Repository
-from agent_git_closure.issue_store import INSTANCE, IssueStore
+from agent_git_closure.db.connection import connect_database
+from agent_git_closure.db.issue_store import INSTANCE, IssueStore
+from agent_git_closure.db.migrate import migrate_database, migration_sources
+from agent_git_closure.integrations.github.models import Issue, Repository
+from tests.support import PostgresTestCase, issue_payload
 
 BUSINESS_KEYS = {
     "agc_repositories": ["instance", "repository_id"],
@@ -36,7 +37,7 @@ class BusinessIdMigrationTests(PostgresTestCase):
     def seed_v1(self):
         # 仅应用首版，再写入同号问题、非空游标和未完成的同步请求。
         with patch(
-            "agent_git_closure.database.migration_sources",
+            "agent_git_closure.db.migrate.migration_sources",
             return_value=migration_sources()[:1],
         ):
             self.assertEqual(migrate_database(self.settings), [1])
@@ -241,7 +242,7 @@ class BusinessIdMigrationTests(PostgresTestCase):
         midpoint = len(statements) // 2
         broken = ";".join(statements[:midpoint]) + "; SELECT 1 / 0;"
         with patch(
-            "agent_git_closure.database.migration_sources",
+            "agent_git_closure.db.migrate.migration_sources",
             return_value=[sources[0], (version, broken, checksum)],
         ):
             with self.assertRaises(psycopg.errors.DivisionByZero):

@@ -1,10 +1,11 @@
 from agno.agent import Agent
 from agno.models.openai import OpenAIChat
 
-from agent_git_closure.config import Settings
+from agent_git_closure.app.settings import Settings
 
 
 def build_demo_agent(settings: Settings) -> Agent:
+    # 构建无工具的问题规划示例，缺少模型密钥时直接报错。
     if not settings.has_api_key:
         raise ValueError("请在环境变量或 .env 中配置 OPENAI_API_KEY。")
 

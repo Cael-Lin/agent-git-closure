@@ -10,33 +10,19 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from unittest.mock import patch
 from urllib.error import HTTPError
-from uuid import uuid4
 
 import psycopg
-from psycopg import sql
 from pydantic import ValidationError
 
-from agent_git_closure.cli import main
-from agent_git_closure.config import Settings
-from agent_git_closure.database import DatabaseError, connect_database, migrate_database
-from agent_git_closure.github import GitHubClient, GitHubError, Issue, Repository
-from agent_git_closure.issue_ingestion import create_webhook_server
-from agent_git_closure.issue_store import INSTANCE, IssueStore
-
-
-def issue_payload(number=1, **overrides):
-    # 构造用于协议和数据库测试的问题快照。
-    return {
-        "id": 100 + number,
-        "number": number,
-        "title": f"问题 {number}",
-        "body": "复现说明",
-        "state": "open",
-        "html_url": f"https://github.com/example/project/issues/{number}",
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-        **overrides,
-    }
+from agent_git_closure.app.cli import main
+from agent_git_closure.app.settings import Settings
+from agent_git_closure.db.connection import DatabaseError, connect_database
+from agent_git_closure.db.issue_store import INSTANCE, IssueStore
+from agent_git_closure.db.migrate import migrate_database
+from agent_git_closure.integrations.github.client import GitHubClient, GitHubError
+from agent_git_closure.integrations.github.models import Issue, Repository
+from agent_git_closure.integrations.github.webhooks import create_webhook_server
+from tests.support import PostgresTestCase, issue_payload
 
 
 class GitHubClientTests(unittest.TestCase):
@@ -44,7 +30,7 @@ class GitHubClientTests(unittest.TestCase):
         # 平台错误不向终端暴露认证信息。
         client = GitHubClient(token="private-token")
         error = HTTPError("https://api.github.com", 429, "private-token", {}, None)
-        with patch("agent_git_closure.github.urlopen", side_effect=error):
+        with patch("agent_git_closure.integrations.github.client.urlopen", side_effect=error):
             with self.assertRaises(GitHubError) as caught:
                 client.repository("example/project")
         self.assertIn("429", str(caught.exception))
@@ -53,7 +39,8 @@ class GitHubClientTests(unittest.TestCase):
     def test_interrupted_http_response_is_reported_as_network_failure(self):
         # 响应读取中断应当明确报网络错误。
         with patch(
-            "agent_git_closure.github.urlopen", side_effect=http.client.IncompleteRead(b"partial")
+            "agent_git_closure.integrations.github.client.urlopen",
+            side_effect=http.client.IncompleteRead(b"partial"),
         ):
             with self.assertRaisesRegex(GitHubError, "网络请求失败"):
                 GitHubClient().repository("example/project")
@@ -111,7 +98,7 @@ class GitHubClientTests(unittest.TestCase):
         with (
             patch("sys.argv", ["agent-git-closure", "db", "import-sqlite", "legacy.sqlite3"]),
             patch("sys.stderr", new_callable=io.StringIO),
-            patch("agent_git_closure.cli.Settings") as settings,
+            patch("agent_git_closure.app.cli.Settings") as settings,
         ):
             with self.assertRaises(SystemExit) as caught:
                 main()
@@ -123,7 +110,7 @@ class GitHubClientTests(unittest.TestCase):
         with (
             patch("sys.argv", ["agent-git-closure", "db", "migrate"]),
             patch(
-                "agent_git_closure.database.migrate_database",
+                "agent_git_closure.db.migrate.migrate_database",
                 side_effect=psycopg.OperationalError("password=private-password"),
             ),
             patch("sys.stderr", new_callable=io.StringIO) as error,
@@ -133,39 +120,6 @@ class GitHubClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 1)
         self.assertIn("OperationalError", error.getvalue())
         self.assertNotIn("private-password", error.getvalue())
-
-
-class PostgresTestCase(unittest.TestCase):
-    # 每个测试使用独立 schema，不读写部署业务表。
-
-    def setUp(self):
-        # 连接真实 PostgreSQL 并建立随机测试 schema。
-        self.settings = self.new_schema()
-        migrate_database(self.settings)
-        self.store = IssueStore(self.settings)
-        self.repository = Repository(id=1, full_name="example/project")
-        self.issue = Issue.model_validate(issue_payload())
-
-    def new_schema(self):
-        # 建立只属于当前测试的 schema，并注册清理。
-        settings = Settings()
-        name = "agc_test_" + uuid4().hex
-        with connect_database(settings) as connection:
-            connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(name)))
-        self.addCleanup(self.drop_schema, settings, name)
-        return settings.model_copy(update={"database_schema": name})
-
-    def drop_schema(self, settings, name):
-        # 只删除测试自己创建的随机 schema。
-        with connect_database(settings) as connection:
-            connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(name)))
-
-    def count(self, table):
-        # 读取隔离 schema 内的记录数量。
-        with self.store.connect() as connection:
-            return connection.execute(
-                sql.SQL("SELECT count(*) AS count FROM {}").format(sql.Identifier(table))
-            ).fetchone()["count"]
 
 
 class StoreTests(PostgresTestCase):
@@ -289,7 +243,7 @@ class StoreTests(PostgresTestCase):
         # 版本 SQL 失败后不留下表或成功版本记录。
         settings = self.new_schema()
         with patch(
-            "agent_git_closure.database.migration_sources",
+            "agent_git_closure.db.migrate.migration_sources",
             return_value=[(1, "CREATE TABLE partial (id INT); INVALID SQL", "bad")],
         ):
             with self.assertRaises(psycopg.errors.SyntaxError):
@@ -355,7 +309,9 @@ class WebhookTests(PostgresTestCase):
 
     def test_opened_issue_is_saved_before_ack_and_repeated_delivery_is_deduplicated(self):
         # 成功响应时另一条连接已能看到快照和请求，重复投递不新增。
-        with self.assertLogs("agent_git_closure.issue_ingestion", level="INFO") as logs:
+        with self.assertLogs(
+            "agent_git_closure.integrations.github.webhooks", level="INFO"
+        ) as logs:
             self.assertEqual(self.post(), 202)
             self.assertEqual(self.post(), 202)
         text = "\n".join(logs.output)
@@ -414,7 +370,7 @@ class WebhookTests(PostgresTestCase):
         # 持久化错误返回 503，恢复后相同 delivery 可以成功。
         with (
             patch.object(self.store, "_issue", side_effect=psycopg.OperationalError("db-private")),
-            self.assertLogs("agent_git_closure.issue_ingestion", level="INFO") as logs,
+            self.assertLogs("agent_git_closure.integrations.github.webhooks", level="INFO") as logs,
         ):
             self.assertEqual(self.post(), 503)
         text = "\n".join(logs.output)

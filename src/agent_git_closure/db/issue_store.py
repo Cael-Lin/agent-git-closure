@@ -6,9 +6,10 @@ from datetime import datetime
 import psycopg
 from psycopg.types.json import Jsonb
 
-from agent_git_closure.config import Settings
-from agent_git_closure.database import DatabaseError, connect_database, verify_versions
-from agent_git_closure.github import Issue, Repository
+from agent_git_closure.app.settings import Settings
+from agent_git_closure.db.connection import DatabaseError, connect_database
+from agent_git_closure.db.migrate import verify_versions
+from agent_git_closure.integrations.github.models import Issue, Repository
 
 INSTANCE = "https://github.com"
 

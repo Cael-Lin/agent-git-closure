@@ -9,9 +9,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import psycopg
 from pydantic import ValidationError
 
-from agent_git_closure.database import DatabaseError
-from agent_git_closure.github import Issue, Repository
-from agent_git_closure.issue_store import IssueStore
+from agent_git_closure.db.connection import DatabaseError
+from agent_git_closure.db.issue_store import IssueStore
+from agent_git_closure.integrations.github.models import Issue, Repository
 
 logger = logging.getLogger(__name__)
 

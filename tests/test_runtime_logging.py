@@ -11,10 +11,10 @@ from unittest.mock import Mock, patch
 
 from pydantic import SecretStr
 
-from agent_git_closure.cli import main
-from agent_git_closure.config import Settings
-from agent_git_closure.runtime_logging import DailyFileHandler, SafeFormatter, runtime_logging
-from agent_git_closure.webhook_forward import forward_webhooks, stop_forwarder
+from agent_git_closure.app.cli import main
+from agent_git_closure.app.logging import DailyFileHandler, SafeFormatter, runtime_logging
+from agent_git_closure.app.settings import Settings
+from agent_git_closure.integrations.github.forwarding import forward_webhooks, stop_forwarder
 
 
 class RuntimeLoggingTests(unittest.TestCase):
@@ -102,9 +102,10 @@ class RuntimeLoggingTests(unittest.TestCase):
         with (
             runtime_logging(self.settings),
             patch(
-                "agent_git_closure.webhook_forward.subprocess.Popen", return_value=process
+                "agent_git_closure.integrations.github.forwarding.subprocess.Popen",
+                return_value=process,
             ) as spawn,
-            patch("agent_git_closure.webhook_forward.stop_forwarder") as cleanup,
+            patch("agent_git_closure.integrations.github.forwarding.stop_forwarder") as cleanup,
         ):
             self.assertEqual(forward_webhooks(self.settings, "example/project", 8001), 7)
         arguments = spawn.call_args.args[0]
@@ -144,8 +145,11 @@ class RuntimeLoggingTests(unittest.TestCase):
         process = Mock()
         process.stdout.__iter__ = Mock(side_effect=KeyboardInterrupt)
         with (
-            patch("agent_git_closure.webhook_forward.subprocess.Popen", return_value=process),
-            patch("agent_git_closure.webhook_forward.stop_forwarder") as cleanup,
+            patch(
+                "agent_git_closure.integrations.github.forwarding.subprocess.Popen",
+                return_value=process,
+            ),
+            patch("agent_git_closure.integrations.github.forwarding.stop_forwarder") as cleanup,
         ):
             with self.assertRaises(KeyboardInterrupt):
                 forward_webhooks(self.settings, "example/project", 8000)
@@ -167,7 +171,7 @@ class RuntimeLoggingTests(unittest.TestCase):
         # 扩展不响应终止信号时，在限时等待后强制结束。
         process = Mock(pid=12345)
         process.wait.side_effect = [subprocess.TimeoutExpired("gh", 10), 0]
-        with patch("agent_git_closure.webhook_forward.os.killpg") as kill:
+        with patch("agent_git_closure.integrations.github.forwarding.os.killpg") as kill:
             stop_forwarder(process)
         self.assertEqual(kill.call_count, 2)
         self.assertEqual([call.kwargs["timeout"] for call in process.wait.call_args_list], [10, 5])
@@ -182,8 +186,11 @@ class RuntimeLoggingTests(unittest.TestCase):
             subprocess.TimeoutExpired("gh --secret private-token", 5),
         ]
         with (
-            patch("agent_git_closure.webhook_forward.subprocess.Popen", return_value=process),
-            patch("agent_git_closure.webhook_forward.os.killpg"),
+            patch(
+                "agent_git_closure.integrations.github.forwarding.subprocess.Popen",
+                return_value=process,
+            ),
+            patch("agent_git_closure.integrations.github.forwarding.os.killpg"),
         ):
             with self.assertRaises(OSError) as caught:
                 forward_webhooks(self.settings, "example/project", 8000)
@@ -196,9 +203,11 @@ class RuntimeLoggingTests(unittest.TestCase):
         settings = self.settings.model_copy(update={"github_repositories": ["example/project"]})
         with (
             patch("sys.argv", ["agent-git-closure", "issues", "forward"]),
-            patch("agent_git_closure.cli.Settings", wraps=Settings, return_value=settings),
-            patch("agent_git_closure.webhook_forward.forward_webhooks", return_value=9) as forward,
-            patch("agent_git_closure.issue_store.IssueStore.check_ready") as database,
+            patch("agent_git_closure.app.cli.Settings", wraps=Settings, return_value=settings),
+            patch(
+                "agent_git_closure.integrations.github.forwarding.forward_webhooks", return_value=9
+            ) as forward,
+            patch("agent_git_closure.db.issue_store.IssueStore.check_ready") as database,
         ):
             with self.assertRaises(SystemExit) as caught:
                 main()
@@ -213,8 +222,8 @@ class RuntimeLoggingTests(unittest.TestCase):
         )
         with (
             patch("sys.argv", ["agent-git-closure", "issues", "forward"]),
-            patch("agent_git_closure.cli.Settings", wraps=Settings, return_value=settings),
-            patch("agent_git_closure.webhook_forward.forward_webhooks") as forward,
+            patch("agent_git_closure.app.cli.Settings", wraps=Settings, return_value=settings),
+            patch("agent_git_closure.integrations.github.forwarding.forward_webhooks") as forward,
             patch("sys.stderr", new_callable=io.StringIO),
         ):
             with self.assertRaises(SystemExit) as caught:
