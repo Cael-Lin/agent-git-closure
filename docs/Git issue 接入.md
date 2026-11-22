@@ -1,4 +1,4 @@
-# GitHub issue 接入
+# Git issue 接入
 
 ## 目标与范围
 
@@ -26,19 +26,22 @@ flowchart LR
     Cursor --> PG
 ```
 
-CLI 负责参数和输出，GitHub 客户端负责仓库查询和分页，存储模块负责事务和同步进度，`issue_sync.py` 负责补拉与后台唤醒。无需增加消息中间件：同步请求计数保存在 PostgreSQL，内存通知仅用于及时唤醒。进程退出后请求仍在，服务重启会为全部配置仓库再次请求同步。
+CLI 负责参数和输出，GitHub 客户端负责仓库查询和分页，存储模块负责事务和同步进度，`services/issue_sync.py` 负责补拉与后台唤醒。无需增加消息中间件：同步请求计数保存在 PostgreSQL，内存通知仅用于及时唤醒。进程退出后请求仍在，服务重启会为全部配置仓库再次请求同步。完整目录和依赖方向见 [代码目录说明](代码目录说明.md)。
 
 | 路径 | 职责 |
 |---|---|
-| `src/agent_git_closure/cli.py` | `db migrate`、`issues serve/sync/list/forward` 和参数校验 |
-| `src/agent_git_closure/config.py` | 数据库、GitHub 请求、webhook secret、重叠窗口和日志目录配置 |
-| `src/agent_git_closure/github.py` | 按仓库稳定 ID 分页读取 issue，过滤 PR |
-| `src/agent_git_closure/issue_ingestion.py` | 签名、事件校验、提交后确认和后台唤醒 |
-| `src/agent_git_closure/issue_sync.py` | 单次同步、首次全量、增量补偿和后台线程 |
-| `src/agent_git_closure/issue_store.py` | 快照、delivery、请求计数和同步进度 |
-| `src/agent_git_closure/database.py` | 显式版本迁移和连接释放 |
-| `src/agent_git_closure/migrations/` | 随包分发的版本 SQL |
-| `tests/` | 协议替身及真实 PostgreSQL 隔离 schema 验证 |
+| `src/agent_git_closure/app/cli.py` | `db migrate`、`issues serve/sync/list/forward` 和参数校验 |
+| `src/agent_git_closure/app/settings.py` | 数据库、GitHub 请求、webhook secret、重叠窗口和日志目录配置 |
+| `src/agent_git_closure/integrations/github/models.py` | GitHub 仓库与 issue 输入校验 |
+| `src/agent_git_closure/integrations/github/client.py` | 仓库身份查询、分页读取 issue 和 PR 过滤 |
+| `src/agent_git_closure/integrations/github/webhooks.py` | 签名、事件校验、提交后确认和后台唤醒 |
+| `src/agent_git_closure/integrations/github/forwarding.py` | 官方 gh-webhook 子进程、输出收集、退出码和取消清理 |
+| `src/agent_git_closure/services/issue_sync.py` | 单次同步、首次全量、增量补偿和后台线程 |
+| `src/agent_git_closure/db/issue_store.py` | 快照、delivery、请求计数和同步进度 |
+| `src/agent_git_closure/db/connection.py` | Psycopg 连接、事务、数据库业务异常和连接释放 |
+| `src/agent_git_closure/db/migrate.py` | 版本 SQL 读取、校验和显式迁移 |
+| `src/agent_git_closure/db/migrations/` | 随包分发的版本 SQL |
+| `tests/` | 协议替身及真实 PostgreSQL 隔离 schema 验证；`tests/support.py` 提供共用样例和基类 |
 
 ## 数据库准备与升级
 
@@ -53,7 +56,7 @@ uv sync --locked
 uv run agent-git-closure db migrate
 ```
 
-数据库和 schema 需提前存在，业务启动不建表。项目表、索引及约束统一使用 `agc_` 前缀，迁移记录表也遵循该约定；数据库名仍为 `agent_git_closure`。`001_issue_store.sql` 创建初始结构，`002_business_ids.sql` 为四张业务表增加内部自增主键；已应用的 SQL 不得修改。`database.py` 按版本管理迁移，`issue_store.py` 继续通过业务唯一键读写。
+数据库和 schema 需提前存在，业务启动不建表。项目表、索引及约束统一使用 `agc_` 前缀，迁移记录表也遵循该约定；数据库名仍为 `agent_git_closure`。`001_issue_store.sql` 创建初始结构，`002_business_ids.sql` 为四张业务表增加内部自增主键；已应用的 SQL 不得修改。`db/migrate.py` 按版本管理迁移，`db/issue_store.py` 继续通过业务唯一键读写。
 
 ### 内部 ID 与业务唯一键
 
@@ -67,15 +70,15 @@ uv run agent-git-closure db migrate
 | `agc_deliveries` | `id` | `instance, delivery_id` | 对应仓库和 issue 编号 |
 | `agc_issue_sync_state` | `id` | `instance, repository_id` | 同步进度、请求计数和完成计数 |
 
-自增 ID 不能代替业务去重。`issue_store.py` 的 `ON CONFLICT` 仍使用上表中的业务字段，更新快照、仓库改名和重复投递不会替换已有记录的 ID。仓库与 issue 的联合外键继续引用业务唯一键，delivery 外键仍延迟到事务提交时检查，允许同一事务先登记投递再保存快照。
+自增 ID 不能代替业务去重。`db/issue_store.py` 的 `ON CONFLICT` 仍使用上表中的业务字段，更新快照、仓库改名和重复投递不会替换已有记录的 ID。仓库与 issue 的联合外键继续引用业务唯一键，delivery 外键仍延迟到事务提交时检查，允许同一事务先登记投递再保存快照。
 
 ```mermaid
 flowchart LR
-    A[已有版本 1 数据库或空 schema] --> B[database.py 校验版本并取得迁移锁]
+    A[已有版本 1 数据库或空 schema] --> B[db/migrate.py 校验版本并取得迁移锁]
     B --> C[001 建初始表，已有版本跳过]
     C --> D[002 增加自增 ID 并保留业务唯一键和外键]
     D --> E[提交结构与迁移记录]
-    E --> F[issue_store.py 按业务唯一键读写]
+    E --> F[db/issue_store.py 按业务唯一键读写]
 ```
 
 ### 升级顺序与失败处理
@@ -84,7 +87,7 @@ flowchart LR
 
 迁移会取得表锁；并发迁移通过 advisory lock 串行执行，普通读写可能短暂等待。锁等待或语句执行超时均按现有数据库配置终止，失败整体回滚到升级前结构，修复原因后可重试。不要通过删库解决普通升级失败。重复迁移返回无新增版本，校验值不匹配或出现未知版本时拒绝运行。事务提交后不能通过删除迁移记录回退；确需恢复时，应在维护窗口使用升级前备份及匹配的程序版本。
 
-新库顺序应用版本 1、2；已有版本 1 的库只应用版本 2。方案涉及 `migrations/002_business_ids.sql`、`database.py` 的版本列表和 `tests/` 的隔离 schema 回归；业务接口、webhook 提交边界及后台补拉顺序保持一致，不产生平台写操作。
+新库顺序应用版本 1、2；已有版本 1 的库只应用版本 2。方案涉及 `db/migrations/002_business_ids.sql`、`db/migrate.py` 的版本列表和 `tests/` 的隔离 schema 回归；业务接口、webhook 提交边界及后台补拉顺序保持一致，不产生平台写操作。
 
 验证使用真实 PostgreSQL 隔离 schema，覆盖空库初始化、存量升级后所有旧字段保留、ID 自动生成及更新后稳定、业务唯一键与外键约束、delivery 延迟检查、并发和重复迁移、第二版中途失败整体回滚与重试，并运行现有 webhook 和同步回归。真实环境升级后核对版本、行数和原有数据；本次不提供 SQLite 导入。
 

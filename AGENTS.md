@@ -112,24 +112,26 @@ uv run agent-git-closure doctor
 
 ## 9. 当前代码与文档入口
 
-以下是定位入口，修改前仍应核对实际文件和职责。新增模块时按功能需要拆分，并同步对应技术文档。
+以下是定位入口，完整目录和依赖方向以 [代码目录说明](docs/代码目录说明.md) 为准，修改前仍应核对实际文件和职责。新增模块时按功能需要拆分，并同步对应技术文档。
 
 | 路径 | 作用 |
 |---|---|
-| `src/agent_git_closure/cli.py` | CLI 参数、命令分发和输出 |
-| `src/agent_git_closure/config.py` | 环境变量与配置校验 |
-| `src/agent_git_closure/runtime_logging.py` | 按本地日期分文件、终端输出、密钥脱敏与处理器释放 |
-| `src/agent_git_closure/webhook_forward.py` | 官方 gh-webhook 子进程、输出收集、退出码和取消清理 |
-| `src/agent_git_closure/agents.py` | 无工具的 Agno 问题规划示例 |
-| `src/agent_git_closure/github.py` | github.com 仓库身份查询、issue 分页与 PR 过滤 |
-| `src/agent_git_closure/issue_ingestion.py` | 本地签名 webhook 接收、提交后确认与后台唤醒 |
-| `src/agent_git_closure/issue_sync.py` | 首次全量、增量补拉与后台同步线程 |
-| `src/agent_git_closure/database.py` | Psycopg 连接、版本校验与显式迁移 |
-| `src/agent_git_closure/migrations/` | 随包分发的版本 SQL |
-| `src/agent_git_closure/issue_store.py` | PostgreSQL 快照、delivery、同步请求与独立进度 |
-| `tests/` | 当前接入与存储行为的自动化测试 |
+| `src/agent_git_closure/app/cli.py` | CLI 参数、命令分发、组件组装和输出 |
+| `src/agent_git_closure/app/settings.py` | 环境变量与配置校验 |
+| `src/agent_git_closure/app/logging.py` | 按本地日期分文件、终端输出、密钥脱敏与处理器释放 |
+| `src/agent_git_closure/integrations/github/forwarding.py` | 官方 gh-webhook 子进程、输出收集、退出码和取消清理 |
+| `src/agent_git_closure/agents/demo.py` | 无工具的 Agno 问题规划示例 |
+| `src/agent_git_closure/integrations/github/models.py` | GitHub 仓库与 issue 输入校验 |
+| `src/agent_git_closure/integrations/github/client.py` | github.com 仓库身份查询、issue 分页与 PR 过滤 |
+| `src/agent_git_closure/integrations/github/webhooks.py` | 本地签名 webhook 接收、提交后确认与后台唤醒 |
+| `src/agent_git_closure/services/issue_sync.py` | 首次全量、增量补拉与后台同步线程 |
+| `src/agent_git_closure/db/connection.py` | Psycopg 连接、事务与数据库业务异常 |
+| `src/agent_git_closure/db/migrate.py` | 版本 SQL 读取、版本校验与显式迁移 |
+| `src/agent_git_closure/db/migrations/` | 随包分发的版本 SQL |
+| `src/agent_git_closure/db/issue_store.py` | PostgreSQL 快照、delivery、同步请求与独立进度 |
+| `tests/` | 当前接入与存储行为的自动化测试；`tests/support.py` 提供共用样例和隔离数据库基类 |
 | `pyproject.toml` / `uv.lock` | 包配置、入口、依赖范围与锁定版本 |
-| [GitHub issue 接入](docs/GitHub%20issue%20接入.md) | 当前 GitHub issue 接入用法与限制 |
+| [Git issue 接入](docs/Git%20issue%20接入.md) | 当前 Git issue 接入用法与限制 |
 | [运行日志说明](docs/运行日志说明.md) | 日志配置、模块职责、查看方式、脱敏与排障 |
 | [项目规划入口](docs/plans/项目规划入口.md) | 整体规划及各主题文档导航 |
 | [系统架构规划](docs/plans/系统架构规划.md) | 组件职责、数据流与运行隔离 |

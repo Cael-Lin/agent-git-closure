@@ -50,7 +50,7 @@ uv run agent-git-closure issues forward --repo owner/repo
 # uv run agent-git-closure issues forward --repo owner/repo --port 8001
 ```
 
-`forward` 每次只接受一个仓库；配置数组恰好有一个仓库时可以省略 `--repo`，多个仓库需分别运行转发命令。接收器和转发进程必须同时运行。转发进程退出时，命令转交其退出码；Ctrl+C 会终止该命令创建的子进程。也可直接运行原始 `gh webhook forward`，但需要自行传入 secret，且不会自动写入项目日志。完整步骤、原始命令示例、token 权限和失败处理见 [GitHub issue 接入](docs/GitHub%20issue%20接入.md)。可在另一终端手动同步并查询快照：
+`forward` 每次只接受一个仓库；配置数组恰好有一个仓库时可以省略 `--repo`，多个仓库需分别运行转发命令。接收器和转发进程必须同时运行。转发进程退出时，命令转交其退出码；Ctrl+C 会终止该命令创建的子进程。也可直接运行原始 `gh webhook forward`，但需要自行传入 secret，且不会自动写入项目日志。完整步骤、原始命令示例、token 权限和失败处理见 [Git issue 接入](docs/Git%20issue%20接入.md)。可在另一终端手动同步并查询快照：
 
 ```bash
 uv run agent-git-closure issues sync --repo owner/repo
@@ -63,7 +63,7 @@ uv run agent-git-closure issues sync --repo owner/repo --full
 
 Webhook 接收创建、编辑、关闭和重开动作，快照、delivery 去重记录和同步请求在同一事务中提交后返回 202，补拉在后台按仓库合并执行。重复 delivery 不增加请求；失败保留旧进度与待处理请求，通过新事件、重启或手动同步重试。应用不运行定时轮询；最后一个事件丢失且没有后续事件时，需要手动同步或重启接收服务。同步只恢复当前快照，不能恢复完整事件历史；需要事件记录时在 GitHub 手动重投失败 delivery。
 
-项目表、迁移记录表、索引及约束统一使用 `agc_` 前缀。`001_issue_store.sql` 创建初始结构，`002_business_ids.sql` 为四张业务表增加自增 `id` 主键，原有业务联合键保留为唯一约束；迁移记录表仍以 `version` 为主键。升级前备份，在维护窗口执行 `db migrate`，已有快照、delivery 和同步进度保留。新库依次应用版本 1、2，已有版本 1 的库只应用版本 2；迁移失败整体回滚，不删库。表结构与升级步骤见 [GitHub issue 接入](docs/GitHub%20issue%20接入.md#数据库准备与升级)。
+项目表、迁移记录表、索引及约束统一使用 `agc_` 前缀。`001_issue_store.sql` 创建初始结构，`002_business_ids.sql` 为四张业务表增加自增 `id` 主键，原有业务联合键保留为唯一约束；迁移记录表仍以 `version` 为主键。升级前备份，在维护窗口执行 `db migrate`，已有快照、delivery 和同步进度保留。新库依次应用版本 1、2，已有版本 1 的库只应用版本 2；迁移失败整体回滚，不删库。表结构与升级步骤见 [Git issue 接入](docs/Git%20issue%20接入.md#数据库准备与升级)。
 
 ## 运行日志说明
 
@@ -99,7 +99,8 @@ uv run python -m unittest discover -s tests -v
 
 ## 文档
 
-- [GitHub issue 接入](docs/GitHub%20issue%20接入.md)：PostgreSQL 准备与升级、全量与增量同步、WebSocket 转发、webhook 与失败恢复。
+- [代码目录说明](docs/代码目录说明.md)：当前代码目录、模块职责、依赖方向和目录调整的兼容约定。
+- [Git issue 接入](docs/Git%20issue%20接入.md)：PostgreSQL 准备与升级、全量与增量同步、WebSocket 转发、webhook 与失败恢复。
 - [运行日志说明](docs/运行日志说明.md)：应用与转发日志、目录配置、按天分文件、查看方式、脱敏与排障。
 - [规划入口](docs/plans/项目规划入口.md)：阅读顺序与当前范围。
 - [架构规划](docs/plans/系统架构规划.md)：多平台接入、Agno 编排、容器与执行器职责。
