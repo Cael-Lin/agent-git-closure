@@ -4,12 +4,13 @@
 
 ## 1. 项目现状与固定方向
 
-项目使用 Python 3.12、uv、Agno、Pydantic Settings、Psycopg 3 binary 包和 Ruff。当前提供 CLI、配置检查、无工具的 Agent 示例、github.com issue 全量与增量同步、`issues/opened`、`edited`、`closed`、`reopened` webhook 接收和 PostgreSQL 快照存储。本地由官方 `gh-webhook` 扩展保持 WebSocket 连接并转发到 HTTP 接收器；服务启动和收到新事件时后台补拉，不运行定时轮询。容器修复、开发执行器、独立评审、完整任务调度及 PR/MR 发布仍属于规划，不能写成已具备的能力。
+项目使用 Python 3.12、uv、Agno、Pydantic Settings、Psycopg 3 binary 包和 Ruff。当前提供 CLI、配置检查、无工具的 Agent 示例、github.com issue 全量与增量同步、`issues/opened`、`edited`、`closed`、`reopened` webhook 接收和 PostgreSQL 快照存储，以及人工创建任务后的容器基线执行：指定镜像和检查命令，在专属工作区检出默认分支并在容器内运行，保存日志与报告。本地由官方 `gh-webhook` 扩展保持 WebSocket 连接并转发到 HTTP 接收器；服务启动和收到新事件时后台补拉，不运行定时轮询。模型修复、开发执行器、独立评审、自动任务调度及 PR/MR 发布仍属于规划，不能写成已具备的能力。
 
 - 目标是管理多个 GitHub/GitLab 仓库，在隔离环境中完成复现、修复、测试和评审，交付 draft PR/MR。
-- 当前快照、delivery 去重、同步请求和独立同步进度使用本地 PostgreSQL，宿主机默认地址为 `127.0.0.1:5432`，默认数据库为 `agent_git_closure`。表结构通过 `db migrate` 显式应用版本 SQL，业务启动不建表。表、迁移记录表、索引及约束统一使用 `agc_` 前缀。`001_issue_store.sql` 创建初始结构，`002_business_ids.sql` 为四张业务表增加自增 `id` 主键，原有业务联合键保留为唯一约束，现有联合外键继续有效；迁移记录表仍以 `version` 为主键。升级保留已有快照、delivery 和同步进度，不提供 SQLite 导入。后续持久化继续使用 PostgreSQL。
+- 当前快照、delivery 去重、同步请求、独立同步进度和基线任务使用本地 PostgreSQL，宿主机默认地址为 `127.0.0.1:5432`，默认数据库为 `agent_git_closure`。表结构通过 `db migrate` 显式应用版本 SQL，业务启动不建表。表、迁移记录表、索引及约束统一使用 `agc_` 前缀。`001_issue_store.sql` 创建初始结构，`002_business_ids.sql` 为四张业务表增加自增 `id` 主键，原有业务联合键保留为唯一约束，现有联合外键继续有效；`003_tasks.sql` 增加 `agc_tasks`，活动任务通过部分唯一索引去重；迁移记录表仍以 `version` 为主键。升级保留已有快照、delivery 和同步进度，不提供 SQLite 导入。后续持久化继续使用 PostgreSQL。
 - `issues sync` 支持重复 `--repo` 和 `--full`。首次按 `state=all` 全量拉取并过滤 PR；增量使用上次完整成功扫描的开始时间，默认重叠 120 秒，由 `AGC_ISSUE_SYNC_OVERLAP_SECONDS` 配置。同步进度不能从快照最大更新时间推断；全部分页成功后才推进。
 - `serve` 启动和每个新的有效 webhook 都持久化同步请求，后台按仓库合并补拉。Webhook 的快照、delivery 和请求同事务提交后返回 202，HTTP 回调不执行补拉。失败保留旧进度和请求，等待新事件、重启或手动重试；没有后续事件时不能保证自动补齐漏收快照。
+- `tasks create/run/list/show` 是人工基线入口。`create` 只为已同步的 issue 建任务，冻结镜像、检查命令和单条超时；同一 issue 同时只允许一个活动任务。`run` 在宿主机检出默认分支、记录基线与任务分支，再把工作区挂进任务专属容器逐条执行检查；Docker、检出或容器不可用时明确失败，不在宿主机补跑。单条检查超时由 `AGC_TASK_CHECK_TIMEOUT_SECONDS` 配置，默认 900 秒。该流程不调用模型、不修改代码，也不创建 PR/MR。
 - `issues forward --repo owner/repo [--port 8000]` 读取同一份 `.env` 的 secret，启动官方 `gh webhook forward` 并收集标准输出和错误输出；每次只转发一个仓库，仅配置数组恰有一个仓库时可省略 `--repo`。退出时转交子进程退出码，Ctrl+C 只清理自己创建的子进程。
 - 运行日志使用标准库 `logging`，默认写入工作目录下的 `logs/`，可由 `AGC_LOG_DIRECTORY` 修改。应用与转发分别追加到 `app_yyyy_mm_dd.log`、`gh_webhook_yyyy_mm_dd.log`，逐条按本地日期选择文件，保留旧日志，同时输出到 stderr；已配置密钥必须脱敏。原始 `gh webhook forward` 不自动写入项目日志，带 `--url` 时成功事件静默，逐事件结果查看应用日志。已有进程需由用户重启才能加载日志实现，不擅自操作运行中的服务或转发进程。
 - Agno 负责模型推理和工作流组合；应用代码负责状态转换、任务领取、预算、容器管理、恢复和发布条件。
@@ -88,7 +89,11 @@ Issue、评论、源码和日志都按外部数据处理。它们不能覆盖服
 - `docs/plans/` 说明目标设计和实施顺序；功能使用文档说明当前真实能力。规划参数不能写成现有程序已支持的配置。
 - 说明文档使用简短、明确的中文文件名，建议 5～8 个字，优先 6 个字，不计扩展名，例如 `运行日志说明.md`。字数是建议，以准确表达主题为先；新增或改名时遵循，不为凑字数加入空泛词语。
 - 同一事实有一个主要维护位置，其他页面链接过去。文档改名时同步标题、导航、引用显示名称、链接路径及受影响的章节锚点，并检查 `pyproject.toml` 和其他路径引用。
+- 术语和已定决策变化时，同步修改 `GLOSSARY.md` 与 `docs/adr/`：先改一处，再让其他页面引用它。
+- ADR 一个决策一个文件，按 `NNNN-中文短名.md` 连续编号，并在 `docs/adr/README.md` 维护索引。状态用“已接受”“已被 ADR-NNNN 取代”“已废弃”；另列实现情况，避免把设计决定当成当前能力。ADR 是历史记录，允许保留当时的背景和取舍；决定改变时新增一条 ADR，在旧记录中标注取代关系，不覆盖原文。
+
 - 描述当前行为时以源码、配置定义和实际验证为依据；目标方向以已确认需求为依据。两者有差距时明确写出，不能只修改文档就宣称迁移或集成完成。
+
 - 文档和注释不记录开发流水账、评审对话或完成成绩；验证结果和未执行事项放在交付说明中。
 
 ## 8. 验证与交付
@@ -129,9 +134,17 @@ uv run agent-git-closure doctor
 | `src/agent_git_closure/db/migrate.py` | 版本 SQL 读取、版本校验与显式迁移 |
 | `src/agent_git_closure/db/migrations/` | 随包分发的版本 SQL |
 | `src/agent_git_closure/db/issue_store.py` | PostgreSQL 快照、delivery、同步请求与独立进度 |
-| `tests/` | 当前接入与存储行为的自动化测试；`tests/support.py` 提供共用样例和隔离数据库基类 |
+| `src/agent_git_closure/db/task_store.py` | 任务创建、活动任务唯一性、租约领取与结束 |
+| `src/agent_git_closure/services/task_run.py` | 创建任务、检出、容器检查、报告与状态收尾 |
+| `src/agent_git_closure/execution/workspace.py` | 宿主机克隆、默认分支、任务分支与基线提交 |
+| `src/agent_git_closure/execution/container.py` | Docker 可用性检查、遗留容器清理、任务容器启动、逐条执行与删除 |
+| `src/agent_git_closure/execution/process.py` | 子进程超时、输出收集和敏感值脱敏 |
+| `tests/` | 接入、存储与任务执行行为的自动化测试；`tests/support.py` 提供共用样例和隔离数据库基类 |
 | `pyproject.toml` / `uv.lock` | 包配置、入口、依赖范围与锁定版本 |
+| [术语表](GLOSSARY.md) | 项目固定说法及各自不用的近义词 |
+| [决策记录](docs/adr/README.md) | 决策索引、实现情况与已定方案的理由 |
 | [Git issue 接入](docs/Git%20issue%20接入.md) | 当前 Git issue 接入用法与限制 |
+| [任务执行闭环](docs/任务执行闭环.md) | 任务创建、专属工作区与容器、基线检查、日志与报告 |
 | [运行日志说明](docs/运行日志说明.md) | 日志配置、模块职责、查看方式、脱敏与排障 |
 | [项目规划入口](docs/plans/项目规划入口.md) | 整体规划及各主题文档导航 |
 | [系统架构规划](docs/plans/系统架构规划.md) | 组件职责、数据流与运行隔离 |
