@@ -223,7 +223,7 @@ class StoreTests(PostgresTestCase):
         settings = self.new_schema()
         with ThreadPoolExecutor(max_workers=4) as executor:
             results = list(executor.map(migrate_database, [settings] * 4))
-        self.assertEqual(sum(result == [1, 2] for result in results), 1)
+        self.assertEqual(sum(result == [1, 2, 3] for result in results), 1)
         self.assertEqual(sum(result == [] for result in results), 3)
         IssueStore(settings).check_ready()
 
@@ -248,7 +248,7 @@ class StoreTests(PostgresTestCase):
         ):
             with self.assertRaises(psycopg.errors.SyntaxError):
                 migrate_database(settings)
-        self.assertEqual(migrate_database(settings), [1, 2])
+        self.assertEqual(migrate_database(settings), [1, 2, 3])
         with connect_database(settings) as connection:
             self.assertIsNone(
                 connection.execute("SELECT to_regclass('partial') AS name").fetchone()["name"]

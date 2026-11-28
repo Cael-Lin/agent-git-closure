@@ -18,7 +18,7 @@ def main() -> None:
     # 解析 CLI 并展示中文结果，避免把连接凭据写入错误输出。
     parser = argparse.ArgumentParser(
         prog="agent-git-closure",
-        description="GitHub issue webhook 接入、数据库管理与 Agno 问题规划示例。",
+        description="GitHub issue 接入、基线任务执行、数据库管理与 Agno 问题规划示例。",
     )
     parser.add_argument("--version", action="version", version=version("agent-git-closure"))
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -38,6 +38,22 @@ def main() -> None:
     sync.add_argument("--full", action="store_true", help="忽略时间下限，复核全部当前快照")
     listing = issue_commands.add_parser("list", help="查看 PostgreSQL 中保存的 issue 快照")
     listing.add_argument("--limit", type=int, default=20)
+    tasks = subparsers.add_parser("tasks", help="创建、执行和查看基线任务")
+    task_commands = tasks.add_subparsers(dest="task_command", required=True)
+    task_create = task_commands.add_parser("create", help="为已同步 issue 创建基线任务")
+    task_create.add_argument("--repo", required=True, help="owner/repo，必须已经同步")
+    task_create.add_argument("--issue", type=int, required=True, help="issue 编号")
+    task_create.add_argument("--image", required=True, help="任务容器镜像，例如 node:22-bookworm")
+    task_create.add_argument(
+        "--check", action="append", required=True, help="检查命令，可重复；按给出顺序执行"
+    )
+    task_create.add_argument("--timeout-seconds", type=int, help="单条检查超时；默认读取配置")
+    task_run = task_commands.add_parser("run", help="领取任务并在专属容器中执行基线检查")
+    task_run.add_argument("--id", type=int, required=True, dest="task_id", help="任务编号")
+    task_list = task_commands.add_parser("list", help="查看最近的任务记录")
+    task_list.add_argument("--limit", type=int, default=20)
+    task_show = task_commands.add_parser("show", help="查看单个任务记录")
+    task_show.add_argument("--id", type=int, required=True, dest="task_id", help="任务编号")
     database = subparsers.add_parser("db", help="显式迁移 PostgreSQL 表结构")
     database_commands = database.add_subparsers(dest="database_command", required=True)
     database_commands.add_parser("migrate", help="应用版本迁移，不删除或重建业务表")
@@ -62,6 +78,7 @@ def main() -> None:
                 for value in (
                     args.command,
                     getattr(args, "issue_command", None),
+                    getattr(args, "task_command", None),
                     getattr(args, "database_command", None),
                 )
                 if value
@@ -110,12 +127,15 @@ def run_command(
         )
         return
 
-    if args.command in {"issues", "db"}:
+    if args.command in {"issues", "db", "tasks"}:
+        from agent_git_closure.execution.errors import ExecutionError
         from agent_git_closure.integrations.github.client import GitHubError
 
         try:
             if args.command == "db":
                 run_database(args, settings)
+            elif args.command == "tasks":
+                run_tasks(parser, args, settings)
             else:
                 run_issues(parser, args, settings)
         except KeyboardInterrupt:
@@ -131,7 +151,7 @@ def run_command(
                 f"数据库操作失败（{type(exc).__name__}，SQLSTATE={exc.sqlstate or '无'}）；"
                 "请检查 PostgreSQL 服务、连接配置与权限，并确认已执行 db migrate。\n",
             )
-        except (DatabaseError, GitHubError, OSError) as exc:
+        except (DatabaseError, GitHubError, ExecutionError, OSError) as exc:
             logger.error(
                 "操作失败：%s", exc if not isinstance(exc, OSError) else type(exc).__name__
             )
@@ -157,6 +177,60 @@ def run_database(args: argparse.Namespace, settings: Settings) -> None:
     changed = migrate_database(settings)
     logger.info("数据库迁移完成：应用版本=%s", changed)
     print(json.dumps({"applied_versions": changed}, ensure_ascii=False))
+
+
+def run_tasks(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, settings: Settings
+) -> None:
+    # 校验任务参数，再创建、执行或查询任务；检查失败用退出码 1 表示。
+    from agent_git_closure.db.task_store import TaskStore
+    from agent_git_closure.services.task_run import create_task, run_task
+
+    if args.task_command == "create":
+        if args.timeout_seconds is not None and args.timeout_seconds <= 0:
+            parser.error("--timeout-seconds 必须大于 0")
+    elif args.task_command == "list":
+        if args.limit <= 0:
+            parser.error("--limit 必须大于 0")
+    elif args.task_id <= 0:
+        parser.error("--id 必须大于 0")
+
+    store = TaskStore(settings)
+    store.check_ready()
+
+    if args.task_command == "create":
+        timeout = (
+            args.timeout_seconds
+            if args.timeout_seconds is not None
+            else settings.task_check_timeout_seconds
+        )
+        task, created = create_task(
+            settings, args.repo, args.issue, args.image, args.check, timeout
+        )
+        print(
+            json.dumps(
+                {"task": task.to_dict(), "created": created},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+    if args.task_command == "run":
+        result = run_task(settings, args.task_id)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        if result["task"]["status"] != "succeeded":
+            raise SystemExit(1)
+        return
+    if args.task_command == "list":
+        print(
+            json.dumps(
+                [task.to_dict() for task in store.list(args.limit)],
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+    print(json.dumps(store.get(args.task_id).to_dict(), ensure_ascii=False, indent=2))
 
 
 def run_issues(
