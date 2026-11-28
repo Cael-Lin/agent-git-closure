@@ -7,7 +7,7 @@ from agent_git_closure.app.settings import Settings
 from agent_git_closure.db.connection import DatabaseError, connect_database
 
 # 按版本顺序执行迁移；校验值阻止已有数据库误用不同的表结构。
-MIGRATIONS = ("001_issue_store.sql", "002_business_ids.sql")
+MIGRATIONS = ("001_issue_store.sql", "002_business_ids.sql", "003_tasks.sql")
 
 
 def migration_sources() -> list[tuple[int, str, str]]:

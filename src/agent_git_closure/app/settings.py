@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     github_webhook_secret: SecretStr | None = None
     github_timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
     issue_sync_overlap_seconds: int = Field(default=120, ge=1)
+    task_check_timeout_seconds: int = Field(default=900, ge=1)
     database_host: str = Field(default="127.0.0.1", min_length=1)
     database_port: int = Field(default=5432, ge=1, le=65535)
     database_name: str = Field(default="agent_git_closure", min_length=1)

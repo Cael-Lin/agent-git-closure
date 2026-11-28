@@ -81,7 +81,7 @@ class BusinessIdMigrationTests(PostgresTestCase):
 
     def test_empty_database_uses_identity_primary_keys_and_business_unique_keys(self):
         # 空库的四张业务表使用自增主键，迁移记录仍用版本号作主键。
-        self.assertEqual(migrate_database(self.settings), [1, 2])
+        self.assertEqual(migrate_database(self.settings), [1, 2, 3])
         with self.store.connect() as connection:
             for table, keys in BUSINESS_KEYS.items():
                 with self.subTest(table=table):
@@ -136,7 +136,7 @@ class BusinessIdMigrationTests(PostgresTestCase):
         before = self.business_rows()
         with self.store.connect() as connection:
             version = connection.execute("SELECT * FROM agc_schema_migrations").fetchone()
-        self.assertEqual(migrate_database(self.settings), [2])
+        self.assertEqual(migrate_database(self.settings), [2, 3])
         self.store.check_ready()
         after = self.business_rows()
         for table, rows in after.items():
@@ -205,7 +205,13 @@ class BusinessIdMigrationTests(PostgresTestCase):
         before = self.foreign_keys()
         self.assertEqual(len(before), 3)
         migrate_database(self.settings)
-        self.assertEqual(self.foreign_keys(), before)
+        after = self.foreign_keys()
+        # 版本 3 新增任务外键，原有三条外键的名称、列和延迟属性保持不变。
+        self.assertEqual([fk for fk in after if fk["conname"] != "agc_tasks_issue_fkey"], before)
+        self.assertEqual(
+            [fk["conname"] for fk in after if fk["conname"] == "agc_tasks_issue_fkey"],
+            ["agc_tasks_issue_fkey"],
+        )
         with self.store.connect() as connection:
             connection.execute(
                 "INSERT INTO agc_deliveries (instance, delivery_id, repository_id, issue_number) "
@@ -254,7 +260,7 @@ class BusinessIdMigrationTests(PostgresTestCase):
                 connection.execute("SELECT version FROM agc_schema_migrations").fetchall(),
                 [{"version": 1}],
             )
-        self.assertEqual(migrate_database(self.settings), [2])
+        self.assertEqual(migrate_database(self.settings), [2, 3])
         self.store.check_ready()
 
     def test_concurrent_v1_upgrades_apply_v2_once(self):
@@ -263,7 +269,7 @@ class BusinessIdMigrationTests(PostgresTestCase):
         before = self.business_rows()
         with ThreadPoolExecutor(max_workers=4) as executor:
             results = list(executor.map(migrate_database, [self.settings] * 4))
-        self.assertEqual(results.count([2]), 1)
+        self.assertEqual(results.count([2, 3]), 1)
         self.assertEqual(results.count([]), 3)
         for table, rows in self.business_rows().items():
             self.assertEqual(
