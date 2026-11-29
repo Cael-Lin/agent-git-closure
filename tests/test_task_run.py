@@ -91,6 +91,7 @@ class RunTaskTests(unittest.TestCase):
         # 构造只包含服务实际读取字段的任务。
         return FakeTask(
             id=1,
+            flow="baseline",
             repository="example/project",
             issue_number=8,
             issue_title="示例问题",
@@ -157,6 +158,15 @@ class RunTaskTests(unittest.TestCase):
         self.assertEqual(report["status"], "succeeded")
         self.assertEqual(len(report["checks"]), 3)
         self.assertIsNone(report["error"])
+
+    def test_agent_flow_is_rejected_before_claim(self):
+        # 基线入口不执行 agent 任务，也不领取租约。
+        store = FakeStore(self.task())
+        store.task.flow = "agent"
+        with patch("agent_git_closure.services.task_run.TaskStore", return_value=store):
+            with self.assertRaisesRegex(ExecutionError, "agent 流程"):
+                run_task(Settings(github_token=None), 1, workspace_root=Path("/tmp"))
+        self.assertEqual(store.claimed, [])
 
     def test_workspace_failure_marks_failed_without_starting_container(self):
         # 检出失败时不创建容器，任务和报告仍记录失败原因。

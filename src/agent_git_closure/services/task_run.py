@@ -75,6 +75,9 @@ def run_task(
     # 领取任务后依次检出、启动容器、执行检查，最后写报告并结束任务。
     store = TaskStore(settings)
     task = store.get(task_id)
+    # 三角色流程还没有接入执行命令，不能让基线流程领取 agent 任务。
+    if task.flow != "baseline":
+        raise ExecutionError(f"任务 {task_id} 属于 {task.flow} 流程，当前版本还不能执行")
     owner = f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"
     lease_seconds = max(
         MIN_LEASE_SECONDS,

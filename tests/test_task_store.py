@@ -1,5 +1,6 @@
 import unittest
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import psycopg
 
@@ -23,6 +24,19 @@ class TaskStoreTests(PostgresTestCase):
             image,
             checks or ["npm test"],
             timeout,
+        )
+
+    def create_agent(self, issue_number=1, config_snapshot=None, budget=None):
+        # 创建带最小配置快照的 agent 任务。
+        return self.tasks.create(
+            "Example/Project",
+            issue_number,
+            "node:22",
+            ["true"],
+            30,
+            flow="agent",
+            config_snapshot=config_snapshot or {"schema_version": 1},
+            budget=budget or {"max_rounds": 3},
         )
 
     def test_create_queues_task_with_frozen_config(self):
@@ -141,6 +155,166 @@ class TaskStoreTests(PostgresTestCase):
                     (task.instance, task.repository_id, task.issue_number),
                 )
         self.assertEqual(caught.exception.diag.constraint_name, "agc_tasks_active_identity_key")
+
+    def test_agent_flow_statuses_keep_active_identity_and_terminal_status_releases(self):
+        # 人工处理仍占用活动任务唯一键，终态释放后可以创建新任务。
+        task, _ = self.create()
+        with self.tasks.connect() as connection:
+            connection.execute(
+                """UPDATE agc_tasks
+                      SET flow='agent', config_snapshot='{}'::jsonb, status='needs_human'
+                    WHERE id=%s""",
+                (task.id,),
+            )
+        reused, created = self.create()
+        self.assertFalse(created)
+        self.assertEqual(reused.id, task.id)
+        self.assertEqual(self.count("agc_tasks"), 1)
+
+        with self.tasks.connect() as connection:
+            connection.execute(
+                "UPDATE agc_tasks SET status='change_opened' WHERE id=%s", (task.id,)
+            )
+        second, created = self.create()
+        self.assertTrue(created)
+        self.assertNotEqual(second.id, task.id)
+        self.assertEqual(self.count("agc_tasks"), 2)
+
+    def test_create_agent_task_requires_snapshot_and_keeps_defaults(self):
+        # agent 任务必须有配置快照；初始轮次和费用为 0，基线任务不能带这些配置。
+        task, created = self.create_agent()
+        self.assertTrue(created)
+        self.assertEqual(task.flow, "agent")
+        self.assertEqual(task.config_snapshot, {"schema_version": 1})
+        self.assertEqual(task.budget, {"max_rounds": 3})
+        self.assertEqual(task.current_round, 0)
+        self.assertEqual(task.used_cost_usd, Decimal("0.000000"))
+        self.assertIsNone(task.candidate_sha)
+        self.assertIsNone(task.cancel_requested_at)
+
+        with self.assertRaisesRegex(ValueError, "配置快照"):
+            self.tasks.create("example/project", 2, "node:22", ["true"], 30, flow="agent")
+        with self.assertRaisesRegex(ValueError, "不使用配置快照"):
+            self.tasks.create(
+                "example/project",
+                2,
+                "node:22",
+                ["true"],
+                30,
+                config_snapshot={"schema_version": 1},
+            )
+        with self.assertRaisesRegex(ValueError, "不使用预算快照"):
+            self.tasks.create(
+                "example/project", 2, "node:22", ["true"], 30, budget={"max_rounds": 3}
+            )
+        with self.assertRaisesRegex(ValueError, "未知的任务流程"):
+            self.tasks.create("example/project", 2, "node:22", ["true"], 30, flow="other")
+
+    def test_agent_claim_moves_queued_task_to_triaging_and_recovers_stage(self):
+        # 首次领取进入 triaging；租约过期后按中断时的阶段恢复。
+        task, _ = self.create_agent()
+        claimed = self.tasks.claim(task.id, "owner-a", 60)
+        self.assertEqual(claimed.status, "triaging")
+        self.assertEqual(claimed.lease_owner, "owner-a")
+        self.assertIsNotNone(claimed.started_at)
+        with self.assertRaisesRegex(DatabaseError, "其他执行者"):
+            self.tasks.claim(task.id, "owner-b", 60)
+
+        with self.tasks.connect() as connection:
+            connection.execute(
+                """UPDATE agc_tasks SET status='coding', lease_expires_at=%s
+                    WHERE id=%s""",
+                (datetime.now(UTC) - timedelta(minutes=1), task.id),
+            )
+        recovered = self.tasks.claim(task.id, "owner-b", 60)
+        self.assertEqual(recovered.status, "coding")
+        self.assertEqual(recovered.lease_owner, "owner-b")
+
+    def test_needs_human_requires_resume_and_keeps_progress(self):
+        # 人工处理会释放租约并阻止自动领取，恢复后保留轮次和累计费用。
+        task, _ = self.create_agent()
+        self.tasks.claim(task.id, "owner", 60)
+        with self.tasks.connect() as connection:
+            connection.execute(
+                "UPDATE agc_tasks SET current_round=2, used_cost_usd=0.5 WHERE id=%s",
+                (task.id,),
+            )
+        paused = self.tasks.set_status(task.id, "owner", "needs_human", error="缺少复现步骤")
+        self.assertEqual(paused.status, "needs_human")
+        self.assertEqual(paused.error, "缺少复现步骤")
+        self.assertIsNone(paused.lease_owner)
+        with self.assertRaisesRegex(DatabaseError, "tasks resume"):
+            self.tasks.claim(task.id, "owner-b", 60)
+
+        resumed = self.tasks.resume(task.id)
+        self.assertEqual(resumed.status, "queued")
+        self.assertEqual(resumed.current_round, 2)
+        self.assertEqual(resumed.used_cost_usd, Decimal("0.500000"))
+        claimed = self.tasks.claim(task.id, "owner-b", 60)
+        self.assertEqual(claimed.status, "triaging")
+        self.assertIsNone(claimed.error)
+
+    def test_set_status_enforces_lease_and_terminal_rules(self):
+        # 只有持有租约的执行者能推进状态，终态会释放租约且不能改写。
+        task, _ = self.create_agent()
+        self.tasks.claim(task.id, "owner", 60)
+        with self.assertRaisesRegex(DatabaseError, "租约已失效"):
+            self.tasks.set_status(task.id, "other", "coding")
+        with self.assertRaises(ValueError):
+            self.tasks.set_status(task.id, "owner", "queued")
+
+        finished = self.tasks.set_status(
+            task.id,
+            "owner",
+            "succeeded",
+            candidate_sha="c" * 40,
+            report_path="/tmp/tasks/1/report.json",
+        )
+        self.assertEqual(finished.status, "succeeded")
+        self.assertEqual(finished.candidate_sha, "c" * 40)
+        self.assertEqual(finished.report_path, "/tmp/tasks/1/report.json")
+        self.assertIsNotNone(finished.finished_at)
+        self.assertIsNone(finished.lease_owner)
+        with self.assertRaisesRegex(DatabaseError, "已结束"):
+            self.tasks.set_status(task.id, "owner", "coding")
+        with self.assertRaisesRegex(DatabaseError, "只有 needs_human"):
+            self.tasks.resume(task.id)
+
+    def test_cancel_queued_agent_task(self):
+        # 排队中的 agent 任务直接取消，终态不能再取消。
+        task, _ = self.create_agent()
+        cancelled = self.tasks.cancel(task.id)
+        self.assertEqual(cancelled.status, "cancelled")
+        self.assertIsNotNone(cancelled.cancel_requested_at)
+        self.assertIsNotNone(cancelled.finished_at)
+        self.assertIsNone(cancelled.lease_owner)
+        with self.assertRaisesRegex(DatabaseError, "已结束"):
+            self.tasks.cancel(task.id)
+
+    def test_cancel_active_agent_task_only_sets_flag(self):
+        # 运行中的 agent 任务只写取消标记，由执行者在阶段边界收尾。
+        task, _ = self.create_agent()
+        self.tasks.claim(task.id, "owner", 60)
+        flagged = self.tasks.cancel(task.id)
+        self.assertEqual(flagged.status, "triaging")
+        self.assertIsNotNone(flagged.cancel_requested_at)
+        self.assertEqual(flagged.lease_owner, "owner")
+        with self.assertRaisesRegex(DatabaseError, "已请求取消"):
+            self.tasks.set_status(task.id, "owner", "coding")
+        finished = self.tasks.set_status(task.id, "owner", "cancelled")
+        self.assertEqual(finished.status, "cancelled")
+        self.assertIsNone(finished.lease_owner)
+        self.assertIsNotNone(finished.cancel_requested_at)
+
+    def test_cancel_baseline_task_queued_only(self):
+        # 排队中的基线任务可以取消；运行中的基线任务交给进程信号处理。
+        queued, _ = self.create()
+        self.assertEqual(self.tasks.cancel(queued.id).status, "cancelled")
+
+        running, _ = self.create()
+        self.tasks.claim(running.id, "owner", 60)
+        with self.assertRaisesRegex(DatabaseError, "运行中的基线任务"):
+            self.tasks.cancel(running.id)
 
     def test_check_constraints_reject_invalid_configuration(self):
         # 状态、镜像、检查数组、超时和 issue 编号都有数据库层约束。

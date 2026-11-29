@@ -291,7 +291,7 @@ class SyncTests(PostgresTestCase):
 class MigrationTests(PostgresTestCase):
     def test_migrations_create_prefixed_tables_and_index(self):
         # 所有版本应用后，项目表与索引都带统一前缀。
-        self.assertEqual([version for version, _, _ in migration_sources()], [1, 2, 3])
+        self.assertEqual([version for version, _, _ in migration_sources()], [1, 2, 3, 4])
         with self.store.connect() as connection:
             tables = connection.execute(
                 "SELECT tablename FROM pg_tables WHERE schemaname=%s",
@@ -317,11 +317,17 @@ class MigrationTests(PostgresTestCase):
                 "agc_deliveries",
                 "agc_issue_sync_state",
                 "agc_tasks",
+                "agc_task_rounds",
+                "agc_agent_runs",
+                "agc_task_checks",
             },
         )
         self.assertIn({"indexname": "agc_issues_updated_at_idx"}, indexes)
         self.assertTrue(all(row["indexname"].startswith("agc_") for row in indexes))
-        self.assertEqual(versions, [{"version": 1}, {"version": 2}, {"version": 3}])
+        self.assertEqual(
+            versions,
+            [{"version": 1}, {"version": 2}, {"version": 3}, {"version": 4}],
+        )
         self.assertEqual(foreign_key, {"condeferrable": True, "condeferred": True})
         self.store.request_sync(self.repository)
         self.assertIsNone(self.store.sync_state(self.repository).cursor)
@@ -351,7 +357,7 @@ class MigrationTests(PostgresTestCase):
                 (settings.database_schema,),
             ).fetchall()
         self.assertEqual(tables, [])
-        self.assertEqual(migrate_database(settings), [1, 2, 3])
+        self.assertEqual(migrate_database(settings), [1, 2, 3, 4])
         IssueStore(settings).check_ready()
 
 

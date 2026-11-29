@@ -6,6 +6,31 @@ from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _validate_gateway_url(value: str, *, field_name: str, allow_loopback: bool) -> str:
+    # 只接受不带凭据、查询参数和片段的 http/https 网关地址。
+    value = value.strip().rstrip("/")
+    if not value:
+        return ""
+    if any(character.isspace() for character in value):
+        raise ValueError(f"{field_name} 不能包含空白字符")
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"{field_name} 必须是 http/https 地址")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{field_name} 不能包含用户名或密码")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"{field_name} 不能包含查询参数或片段")
+    host = (parsed.hostname or "").lower()
+    loopback = host in {"localhost", "127.0.0.1", "0.0.0.0", "::1", "::"} or host.startswith("127.")
+    if loopback and not allow_loopback:
+        raise ValueError(f"{field_name} 不能使用容器自身的回环地址")
+    try:
+        parsed.port
+    except ValueError:
+        raise ValueError(f"{field_name} 端口无效") from None
+    return value
+
+
 class Settings(BaseSettings):
     # 从环境变量和 .env 读取模型、GitHub 接入及数据库配置。
 
@@ -36,6 +61,12 @@ class Settings(BaseSettings):
     pi_timeout_seconds: int = Field(default=1800, ge=1)
     pi_thinking: str = Field(default="high", pattern=r"^(off|minimal|low|medium|high|xhigh|max)$")
     pi_api_key: SecretStr | None = None
+    triage_provider: str = Field(default="magpie", min_length=1)
+    triage_model: str | None = Field(default=None, min_length=1)
+    # 判断 Agent 在宿主机调用网关；容器内地址不一定能从宿主机解析，可单独覆盖。
+    triage_base_url: str = ""
+    triage_timeout_seconds: int = Field(default=120, ge=1, le=3600)
+    triage_max_attempts: int = Field(default=2, ge=1, le=5)
     database_host: str = Field(default="127.0.0.1", min_length=1)
     database_port: int = Field(default=5432, ge=1, le=65535)
     database_name: str = Field(default="agent_git_closure", min_length=1)
@@ -66,30 +97,25 @@ class Settings(BaseSettings):
         # 检查模型密钥是否非空，供配置检查展示和 demo 启动判断。
         return bool(self.openai_api_key and self.openai_api_key.get_secret_value().strip())
 
+    @field_validator("triage_model", mode="before")
+    @classmethod
+    def empty_triage_model_is_unset(cls, value: object) -> object:
+        # 空值表示沿用执行器模型，避免 .env 中留空导致启动失败。
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("pi_base_url")
     @classmethod
     def validate_pi_base_url(cls, value: str) -> str:
         # 只接受容器内可达的 http/https 地址，拒绝凭据、查询参数和容器自身回环。
-        value = value.strip().rstrip("/")
-        if not value:
-            return ""
-        if any(character.isspace() for character in value):
-            raise ValueError("AGC_PI_BASE_URL 不能包含空白字符")
-        parsed = urlsplit(value)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError("AGC_PI_BASE_URL 必须是 http/https 地址")
-        if parsed.username or parsed.password:
-            raise ValueError("AGC_PI_BASE_URL 不能包含用户名或密码")
-        if parsed.query or parsed.fragment:
-            raise ValueError("AGC_PI_BASE_URL 不能包含查询参数或片段")
-        host = (parsed.hostname or "").lower()
-        if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1", "::"} or host.startswith("127."):
-            raise ValueError("AGC_PI_BASE_URL 不能使用容器自身的回环地址")
-        try:
-            parsed.port
-        except ValueError:
-            raise ValueError("AGC_PI_BASE_URL 端口无效") from None
-        return value
+        return _validate_gateway_url(value, field_name="AGC_PI_BASE_URL", allow_loopback=False)
+
+    @field_validator("triage_base_url")
+    @classmethod
+    def validate_triage_base_url(cls, value: str) -> str:
+        # 判断 Agent 在宿主机执行，允许使用本机回环地址访问网关。
+        return _validate_gateway_url(value, field_name="AGC_TRIAGE_BASE_URL", allow_loopback=True)
 
     @field_validator("pi_api_key")
     @classmethod
@@ -108,6 +134,16 @@ class Settings(BaseSettings):
     def has_pi_api_key(self) -> bool:
         # 检查网关密钥是否非空，供连通性检查和模型配置使用。
         return bool(self.pi_api_key and self.pi_api_key.get_secret_value().strip())
+
+    @property
+    def effective_triage_model(self) -> str:
+        # 判断模型默认与执行器模型相同，避免为同一网关重复配置。
+        return self.triage_model or self.pi_model
+
+    @property
+    def effective_triage_base_url(self) -> str:
+        # 未单独配置判断网关时沿用执行器地址。
+        return self.triage_base_url or self.pi_base_url
 
     def secret_values(self) -> list[str]:
         # 收集所有已配置密钥，供日志和产物统一脱敏。
