@@ -11,6 +11,7 @@
 - `issues sync` 支持重复 `--repo` 和 `--full`。首次按 `state=all` 全量拉取并过滤 PR；增量使用上次完整成功扫描的开始时间，默认重叠 120 秒，由 `AGC_ISSUE_SYNC_OVERLAP_SECONDS` 配置。同步进度不能从快照最大更新时间推断；全部分页成功后才推进。
 - `serve` 启动和每个新的有效 webhook 都持久化同步请求，后台按仓库合并补拉。Webhook 的快照、delivery 和请求同事务提交后返回 202，HTTP 回调不执行补拉。失败保留旧进度和请求，等待新事件、重启或手动重试；没有后续事件时不能保证自动补齐漏收快照。
 - `tasks create/run/list/show` 是人工基线入口。`create` 只为已同步的 issue 建任务，冻结镜像、检查命令和单条超时；同一 issue 同时只允许一个活动任务。`run` 在宿主机检出默认分支、记录基线与任务分支，再把工作区挂进任务专属容器逐条执行检查；Docker、检出或容器不可用时明确失败，不在宿主机补跑。单条检查超时由 `AGC_TASK_CHECK_TIMEOUT_SECONDS` 配置，默认 900 秒。该流程不调用模型、不修改代码，也不创建 PR/MR。
+- `pi probe --repo owner/repo --issue N [--check-only]` 是首个执行器接入前的临时验证入口，不属于任务状态机。它读取已同步 issue，在 `.agc/probes/<id>/` 留 prompt、pi 事件、diff 和报告，不写 `agc_tasks`，不提交或推送。`--check-only` 只检查镜像、容器工具和网关连通性；完整模式会发起一次真实模型运行，运行中可能有多轮模型请求。网关地址、供应商、模型、镜像、超时和可选网关 key 由 `AGC_PI_*` 配置；真实上游密钥留在网关，不进入仓库或容器。验证通过只说明 pi 能在隔离容器中改代码，不能写成开发执行器已接入；选型理由和边界见 [ADR-0007](docs/adr/0007-首个执行器选pi.md)。
 - `issues forward --repo owner/repo [--port 8000]` 读取同一份 `.env` 的 secret，启动官方 `gh webhook forward` 并收集标准输出和错误输出；每次只转发一个仓库，仅配置数组恰有一个仓库时可省略 `--repo`。退出时转交子进程退出码，Ctrl+C 只清理自己创建的子进程。
 - 运行日志使用标准库 `logging`，默认写入工作目录下的 `logs/`，可由 `AGC_LOG_DIRECTORY` 修改。应用与转发分别追加到 `app_yyyy_mm_dd.log`、`gh_webhook_yyyy_mm_dd.log`，逐条按本地日期选择文件，保留旧日志，同时输出到 stderr；已配置密钥必须脱敏。原始 `gh webhook forward` 不自动写入项目日志，带 `--url` 时成功事件静默，逐事件结果查看应用日志。已有进程需由用户重启才能加载日志实现，不擅自操作运行中的服务或转发进程。
 - Agno 负责模型推理和工作流组合；应用代码负责状态转换、任务领取、预算、容器管理、恢复和发布条件。
@@ -139,12 +140,16 @@ uv run agent-git-closure doctor
 | `src/agent_git_closure/execution/workspace.py` | 宿主机克隆、默认分支、任务分支与基线提交 |
 | `src/agent_git_closure/execution/container.py` | Docker 可用性检查、遗留容器清理、任务容器启动、逐条执行与删除 |
 | `src/agent_git_closure/execution/process.py` | 子进程超时、输出收集和敏感值脱敏 |
+| `src/agent_git_closure/execution/pi.py` | pi 提示词与模型配置生成、事件解析、diff 收集和脱敏纯函数 |
+| `src/agent_git_closure/services/pi_probe.py` | 临时 pi 验证：读取 issue、检出、容器执行、产物与报告 |
+| `docker/pi.Dockerfile` | pi 1.7.0 验证镜像，含 Node、ripgrep、fd 和 timeout |
 | `tests/` | 接入、存储与任务执行行为的自动化测试；`tests/support.py` 提供共用样例和隔离数据库基类 |
 | `pyproject.toml` / `uv.lock` | 包配置、入口、依赖范围与锁定版本 |
 | [术语表](GLOSSARY.md) | 项目固定说法及各自不用的近义词 |
 | [决策记录](docs/adr/README.md) | 决策索引、实现情况与已定方案的理由 |
 | [Git issue 接入](docs/Git%20issue%20接入.md) | 当前 Git issue 接入用法与限制 |
 | [任务执行闭环](docs/任务执行闭环.md) | 任务创建、专属工作区与容器、基线检查、日志与报告 |
+| [pi 执行器验证](docs/plans/pi%20执行器验证.md) | 首个执行器的临时验证范围、产物、失败处理与验收条件 |
 | [运行日志说明](docs/运行日志说明.md) | 日志配置、模块职责、查看方式、脱敏与排障 |
 | [项目规划入口](docs/plans/项目规划入口.md) | 整体规划及各主题文档导航 |
 | [系统架构规划](docs/plans/系统架构规划.md) | 组件职责、数据流与运行隔离 |

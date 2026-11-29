@@ -154,6 +154,18 @@ class StoreTests(PostgresTestCase):
         self.assertEqual(self.count("agc_issues"), 1)
         self.assertEqual(self.store.list_issues()[0]["repository"], "example/renamed")
 
+    def test_get_issue_reads_snapshot_and_rejects_missing_repository_or_issue(self):
+        # 单条读取按仓库全名忽略大小写；缺仓库和缺 issue 分别给出明确原因。
+        self.store.save_delivery(self.repository, self.issue, "first")
+        stored = self.store.get_issue("EXAMPLE/project", 1)
+        self.assertEqual(stored.repository, "example/project")
+        self.assertEqual(stored.number, 1)
+        self.assertEqual(stored.issue.title, "问题 1")
+        with self.assertRaisesRegex(DatabaseError, "尚未同步"):
+            self.store.get_issue("example/missing", 1)
+        with self.assertRaisesRegex(DatabaseError, "issue #2 尚未同步"):
+            self.store.get_issue("example/project", 2)
+
     def test_delivery_failure_rolls_back_all_records(self):
         # 写快照失败时仓库、投递和同步请求一起回滚。
         with patch.object(self.store, "_issue", side_effect=psycopg.OperationalError):

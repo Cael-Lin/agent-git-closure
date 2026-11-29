@@ -32,6 +32,19 @@ def output_tail(result: CommandResult, limit: int = ERROR_TAIL_CHARS) -> str:
     return text or "无输出"
 
 
+def _sanitize_file(path: Path, sensitive: Sequence[str]) -> None:
+    # 重定向输出可能带出密钥，落盘后立即替换，避免产物直接保留原文。
+    if not sensitive or not path.is_file():
+        return
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    safe = sanitize(text, sensitive)
+    if safe != text:
+        path.write_text(safe, encoding="utf-8")
+
+
 def run_command(
     args: Sequence[str],
     *,
@@ -39,8 +52,50 @@ def run_command(
     env: Mapping[str, str] | None = None,
     cwd: Path | None = None,
     sensitive: Sequence[str] = (),
+    stdout_path: Path | None = None,
+    stderr_path: Path | None = None,
 ) -> CommandResult:
-    # 执行外部命令并合并标准错误；超时作为结果返回，由调用方决定是否算任务失败。
+    # 执行外部命令；默认合并标准错误，指定文件时把标准输出和错误分开保存。
+    if (stdout_path is None) != (stderr_path is None):
+        raise ValueError("stdout_path 和 stderr_path 必须同时提供")
+    if stdout_path is not None and stdout_path == stderr_path:
+        raise ValueError("stdout_path 和 stderr_path 不能是同一个文件")
+    if stdout_path is not None and stderr_path is not None:
+        stdout_path.parent.mkdir(parents=True, exist_ok=True)
+        stderr_path.parent.mkdir(parents=True, exist_ok=True)
+        timed_out = False
+        completed: subprocess.CompletedProcess[str] | None = None
+        with (
+            stdout_path.open("w", encoding="utf-8") as stdout_file,
+            stderr_path.open("w", encoding="utf-8") as stderr_file,
+        ):
+            try:
+                completed = subprocess.run(
+                    list(args),
+                    cwd=str(cwd) if cwd is not None else None,
+                    env=dict(env) if env is not None else None,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            except FileNotFoundError:
+                raise ExecutionError(f"找不到程序：{args[0]}") from None
+            except OSError as exc:
+                raise ExecutionError(f"无法启动程序：{args[0]}（{exc.strerror or exc}）") from None
+        _sanitize_file(stdout_path, sensitive)
+        _sanitize_file(stderr_path, sensitive)
+        if timed_out:
+            return CommandResult(exit_code=None, output="[agc] 命令超时\n", timed_out=True)
+        assert completed is not None
+        # 分开保存时不在内存里再合并，调用方直接读取两个文件。
+        return CommandResult(exit_code=completed.returncode, output="")
+
     try:
         completed = subprocess.run(
             list(args),

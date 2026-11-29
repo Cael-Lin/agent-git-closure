@@ -18,7 +18,9 @@ def main() -> None:
     # 解析 CLI 并展示中文结果，避免把连接凭据写入错误输出。
     parser = argparse.ArgumentParser(
         prog="agent-git-closure",
-        description="GitHub issue 接入、基线任务执行、数据库管理与 Agno 问题规划示例。",
+        description=(
+            "GitHub issue 接入、基线任务执行、pi 执行器验证、数据库管理与 Agno 问题规划示例。"
+        ),
     )
     parser.add_argument("--version", action="version", version=version("agent-git-closure"))
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -54,6 +56,19 @@ def main() -> None:
     task_list.add_argument("--limit", type=int, default=20)
     task_show = task_commands.add_parser("show", help="查看单个任务记录")
     task_show.add_argument("--id", type=int, required=True, dest="task_id", help="任务编号")
+    pi = subparsers.add_parser("pi", help="验证 pi 执行器在专属容器中的运行")
+    pi_commands = pi.add_subparsers(dest="pi_command", required=True)
+    pi_probe = pi_commands.add_parser(
+        "probe", help="读取已同步 issue，在容器内运行一次 pi 并保存证据"
+    )
+    pi_probe.add_argument("--repo", required=True, help="owner/repo，必须已经同步")
+    pi_probe.add_argument("--issue", type=int, required=True, help="issue 编号")
+    pi_probe.add_argument("--image", help="验证镜像；默认读取 AGC_PI_IMAGE")
+    pi_probe.add_argument("--timeout-seconds", type=int, help="pi 墙钟超时；默认读取配置")
+    pi_probe.add_argument("--probe-id", help="验证目录名；不指定时自动生成")
+    pi_probe.add_argument(
+        "--check-only", action="store_true", help="只检查镜像、容器、工具和网关，不调用模型"
+    )
     database = subparsers.add_parser("db", help="显式迁移 PostgreSQL 表结构")
     database_commands = database.add_subparsers(dest="database_command", required=True)
     database_commands.add_parser("migrate", help="应用版本迁移，不删除或重建业务表")
@@ -79,6 +94,7 @@ def main() -> None:
                     args.command,
                     getattr(args, "issue_command", None),
                     getattr(args, "task_command", None),
+                    getattr(args, "pi_command", None),
                     getattr(args, "database_command", None),
                 )
                 if value
@@ -127,7 +143,7 @@ def run_command(
         )
         return
 
-    if args.command in {"issues", "db", "tasks"}:
+    if args.command in {"issues", "db", "tasks", "pi"}:
         from agent_git_closure.execution.errors import ExecutionError
         from agent_git_closure.integrations.github.client import GitHubError
 
@@ -136,6 +152,8 @@ def run_command(
                 run_database(args, settings)
             elif args.command == "tasks":
                 run_tasks(parser, args, settings)
+            elif args.command == "pi":
+                run_pi(parser, args, settings)
             else:
                 run_issues(parser, args, settings)
         except KeyboardInterrupt:
@@ -157,8 +175,8 @@ def run_command(
             )
             parser.exit(1, f"操作失败：{exc}\n")
         except ValidationError:
-            logger.error("GitHub 响应字段格式无效")
-            parser.exit(1, "GitHub 响应字段格式无效。\n")
+            logger.error("平台响应或数据字段格式无效")
+            parser.exit(1, "平台响应或数据字段格式无效。\n")
         return
 
     # 接入和数据库命令已在前面返回，只有 demo 才要求模型密钥并发起模型请求。
@@ -231,6 +249,33 @@ def run_tasks(
         )
         return
     print(json.dumps(store.get(args.task_id).to_dict(), ensure_ascii=False, indent=2))
+
+
+def run_pi(parser: argparse.ArgumentParser, args: argparse.Namespace, settings: Settings) -> None:
+    # 校验验证参数，读取 issue 后运行一次 pi；只有预检通过或修改成功才返回 0。
+    from agent_git_closure.db.issue_store import IssueStore
+    from agent_git_closure.services.pi_probe import run_pi_probe
+
+    if args.issue <= 0:
+        parser.error("--issue 必须大于 0")
+    if args.timeout_seconds is not None and args.timeout_seconds <= 0:
+        parser.error("--timeout-seconds 必须大于 0")
+    if not settings.pi_base_url:
+        parser.error("请配置 AGC_PI_BASE_URL，指向容器内可达的模型网关")
+
+    IssueStore(settings).check_ready()
+    report = run_pi_probe(
+        settings,
+        args.repo,
+        args.issue,
+        image=args.image,
+        timeout_seconds=args.timeout_seconds,
+        probe_id=args.probe_id,
+        check_only=args.check_only,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if report["status"] not in ("checked", "succeeded"):
+        raise SystemExit(1)
 
 
 def run_issues(

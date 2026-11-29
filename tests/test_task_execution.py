@@ -78,7 +78,7 @@ class ContainerTests(unittest.TestCase):
         with patch("agent_git_closure.execution.container.run_command", fake):
             container = TaskContainer(8, "missing:image")
             with self.assertRaisesRegex(ExecutionError, "容器启动失败"):
-                container.start(Path("/tmp/workspace"))
+                container.start(Path("/tmp"))
             container.close()
         self.assertEqual(fake.calls[-1][0], ["docker", "rm", "-f", container.name])
 

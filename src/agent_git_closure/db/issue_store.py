@@ -23,6 +23,14 @@ class SyncState:
     started_at: datetime
 
 
+@dataclass(frozen=True)
+class StoredIssue:
+    # 从快照表读取的仓库全名、问题编号和已校验的问题内容。
+    repository: str
+    number: int
+    issue: Issue
+
+
 class IssueStore:
     # 在 PostgreSQL 中保存仓库、issue 快照和投递去重记录。
 
@@ -163,6 +171,30 @@ class IssueStore:
                    WHERE instance=%s AND repository_id=%s""",
                 (state.started_at, state.requested, INSTANCE, repository.id),
             )
+
+    def get_issue(self, repository_name: str, issue_number: int) -> StoredIssue:
+        # 按仓库全名和编号读取单个快照；查询只读，不创建同步请求。
+        with self.connect() as connection:
+            repository = connection.execute(
+                """SELECT repository_id, full_name FROM agc_repositories
+                   WHERE instance=%s AND lower(full_name)=lower(%s)
+                   ORDER BY repository_id LIMIT 1""",
+                (INSTANCE, repository_name),
+            ).fetchone()
+            if repository is None:
+                raise DatabaseError(f"仓库 {repository_name} 尚未同步；请先执行 issues sync")
+            row = connection.execute(
+                """SELECT number, snapshot FROM agc_issues
+                   WHERE instance=%s AND repository_id=%s AND number=%s""",
+                (INSTANCE, repository["repository_id"], issue_number),
+            ).fetchone()
+        if row is None:
+            raise DatabaseError(f"issue #{issue_number} 尚未同步；请先执行 issues sync")
+        return StoredIssue(
+            repository=repository["full_name"],
+            number=row["number"],
+            issue=Issue.model_validate(row["snapshot"]),
+        )
 
     def list_issues(self, limit: int = 20) -> list[dict]:
         # 按更新时间倒序读取有限数量的快照。

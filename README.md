@@ -2,7 +2,7 @@
 
 基于 Agno 构建的多仓库 issue 自动处理服务。目标是通过配置管理多个 GitHub、GitLab 仓库，接收 issue 创建、编辑、关闭和重开 webhook，在隔离容器内完成问题复现、开发修复、测试和独立评审，并在满足验收条件后推送分支，创建 draft PR/MR。
 
-当前支持 github.com issue 全量与增量同步，接收 `issues/opened`、`edited`、`closed`、`reopened` webhook，并在服务启动和收到新事件时后台补拉。官方 `gh-webhook` 扩展保持 WebSocket 连接，将事件转发到本地 HTTP 接收器；快照、delivery 去重记录和同步进度保存在 PostgreSQL。项目还提供显式数据库迁移、配置检查、无工具的 Agno Agent 示例，以及人工创建任务后在专属容器和工作区中检出基线提交、运行检查命令并保存证据的基线执行。Issue 接入和基线执行都不调用模型，也不修改代码；应用不运行定时轮询。完整多平台仓库配置、GitLab 接入、开发执行器、修复循环、独立评审和自动发布仍处于规划阶段，具体设计见 [实施规划](docs/plans/项目规划入口.md)。
+当前支持 github.com issue 全量与增量同步，接收 `issues/opened`、`edited`、`closed`、`reopened` webhook，并在服务启动和收到新事件时后台补拉。官方 `gh-webhook` 扩展保持 WebSocket 连接，将事件转发到本地 HTTP 接收器；快照、delivery 去重记录和同步进度保存在 PostgreSQL。项目还提供显式数据库迁移、配置检查、无工具的 Agno Agent 示例，以及人工创建任务后在专属容器和工作区中检出基线提交、运行检查命令并保存证据的基线执行。另有一个临时的 `pi probe`，在隔离容器内验证 pi 能否读取 issue 并修改代码，产物只写 `.agc/probes/`，不进入任务状态机。基线执行不调用模型，也不修改代码；`pi probe` 的完整模式会发起真实模型运行。应用不运行定时轮询。完整多平台仓库配置、GitLab 接入、开发执行器、修复循环、独立评审和自动发布仍处于规划阶段，具体设计见 [实施规划](docs/plans/项目规划入口.md)。
 
 ## 目标能力
 
@@ -79,6 +79,25 @@ uv run agent-git-closure tasks show --id 1
 ```
 
 同一个 issue 同时只允许一个 `queued` 或 `running` 任务，重复创建会复用已有任务并输出 `created=false`；任务结束后可以重新创建。工作区、逐条检查日志和 `report.json` 保存在 `.agc/tasks/<id>/`，检查命令失败或超时时任务为 `failed`，`tasks run` 以退出码 1 结束。单条检查超时默认 900 秒，可用 `AGC_TASK_CHECK_TIMEOUT_SECONDS` 调整；创建任务时也可以通过 `--timeout-seconds` 为单个任务指定。Docker 不可用、检出失败或容器启动失败都会让任务明确失败，不会改在宿主机执行仓库命令。当前不调用模型、不修改代码，也不创建 PR/MR。完整设计与失败处理见 [任务执行闭环](docs/任务执行闭环.md)。
+
+## 验证 pi 执行器（临时）
+
+`pi probe` 用于正式执行器接入前的最小验证：读取已同步 issue，在专属容器和 `.agc/probes/<id>/repo` 工作区中运行一次 pi，保存事件、diff 和报告。它不写 `agc_tasks`，不提交、不推送，也不创建 PR/MR。
+
+```bash
+# 构建固定版本的验证镜像。
+docker build -t agc-pi:1.7.0 -f docker/pi.Dockerfile docker/
+
+# 只检查镜像、容器工具和网关连通性，不调用模型。
+uv run agent-git-closure pi probe --repo owner/repo --issue 1 \
+  --image agc-pi:1.7.0 --check-only
+
+# 完整验证会发起真实模型运行，可能产生费用。
+uv run agent-git-closure pi probe --repo owner/repo --issue 1 \
+  --image agc-pi:1.7.0 --timeout-seconds 1800
+```
+
+网关地址、供应商、模型、镜像、超时和可选网关 key 由 `.env` 中的 `AGC_PI_*` 配置；base URL 必须是容器内可达地址，不能写容器自己的 `127.0.0.1`。报告和产物在 `.agc/probes/<id>/`，该目录已被 Git 忽略。验证结果只说明 pi 能在隔离容器中改代码，不代表开发执行器已接入；范围、失败处理和验收条件见 [pi 执行器验证](docs/plans/pi%20执行器验证.md)，选型理由见 [ADR-0007](docs/adr/0007-首个执行器选pi.md)。
 
 ## 运行日志说明
 

@@ -1,5 +1,6 @@
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -28,6 +29,13 @@ class Settings(BaseSettings):
     github_timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
     issue_sync_overlap_seconds: int = Field(default=120, ge=1)
     task_check_timeout_seconds: int = Field(default=900, ge=1)
+    pi_base_url: str = ""
+    pi_provider: str = Field(default="magpie", min_length=1)
+    pi_model: str = Field(default="opencode-go/deepseek-v4.1-flash", min_length=1)
+    pi_image: str = Field(default="agc-pi:1.7.0", min_length=1, max_length=300)
+    pi_timeout_seconds: int = Field(default=1800, ge=1)
+    pi_thinking: str = Field(default="high", pattern=r"^(off|minimal|low|medium|high|xhigh|max)$")
+    pi_api_key: SecretStr | None = None
     database_host: str = Field(default="127.0.0.1", min_length=1)
     database_port: int = Field(default=5432, ge=1, le=65535)
     database_name: str = Field(default="agent_git_closure", min_length=1)
@@ -57,3 +65,57 @@ class Settings(BaseSettings):
     def has_api_key(self) -> bool:
         # 检查模型密钥是否非空，供配置检查展示和 demo 启动判断。
         return bool(self.openai_api_key and self.openai_api_key.get_secret_value().strip())
+
+    @field_validator("pi_base_url")
+    @classmethod
+    def validate_pi_base_url(cls, value: str) -> str:
+        # 只接受容器内可达的 http/https 地址，拒绝凭据、查询参数和容器自身回环。
+        value = value.strip().rstrip("/")
+        if not value:
+            return ""
+        if any(character.isspace() for character in value):
+            raise ValueError("AGC_PI_BASE_URL 不能包含空白字符")
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("AGC_PI_BASE_URL 必须是 http/https 地址")
+        if parsed.username or parsed.password:
+            raise ValueError("AGC_PI_BASE_URL 不能包含用户名或密码")
+        if parsed.query or parsed.fragment:
+            raise ValueError("AGC_PI_BASE_URL 不能包含查询参数或片段")
+        host = (parsed.hostname or "").lower()
+        if host in {"localhost", "127.0.0.1", "0.0.0.0", "::1", "::"} or host.startswith("127."):
+            raise ValueError("AGC_PI_BASE_URL 不能使用容器自身的回环地址")
+        try:
+            parsed.port
+        except ValueError:
+            raise ValueError("AGC_PI_BASE_URL 端口无效") from None
+        return value
+
+    @field_validator("pi_api_key")
+    @classmethod
+    def validate_pi_api_key(cls, value: SecretStr | None) -> SecretStr | None:
+        # 空值表示网关不要求鉴权；非空值至少 8 个字符，避免脱敏时误伤普通文本。
+        if value is None:
+            return None
+        text = value.get_secret_value().strip()
+        if not text:
+            return None
+        if len(text) < 8:
+            raise ValueError("AGC_PI_API_KEY 至少需要 8 个字符")
+        return value
+
+    @property
+    def has_pi_api_key(self) -> bool:
+        # 检查网关密钥是否非空，供连通性检查和模型配置使用。
+        return bool(self.pi_api_key and self.pi_api_key.get_secret_value().strip())
+
+    def secret_values(self) -> list[str]:
+        # 收集所有已配置密钥，供日志和产物统一脱敏。
+        values = (
+            self.github_token,
+            self.github_webhook_secret,
+            self.database_password,
+            self.openai_api_key,
+            self.pi_api_key,
+        )
+        return [value.get_secret_value() for value in values if value and value.get_secret_value()]

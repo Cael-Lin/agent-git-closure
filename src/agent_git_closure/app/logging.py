@@ -55,16 +55,7 @@ class DailyFileHandler(logging.Handler):
 @contextmanager
 def runtime_logging(settings: Settings) -> Iterator[None]:
     # CLI 持有处理器生命周期，不接管 Agno 等第三方库的日志。
-    secrets = [
-        value.get_secret_value()
-        for value in (
-            settings.github_token,
-            settings.github_webhook_secret,
-            settings.database_password,
-            settings.openai_api_key,
-        )
-        if value is not None
-    ]
+    secrets = settings.secret_values()
     formatter = SafeFormatter(secrets)
     configured = []
     try:

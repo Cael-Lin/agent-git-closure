@@ -30,6 +30,7 @@ class RuntimeLoggingTests(unittest.TestCase):
             GITHUB_TOKEN=SecretStr("token-secret"),
             database_password=SecretStr("db-secret"),
             OPENAI_API_KEY=SecretStr("model-secret"),
+            pi_api_key=SecretStr("pi-secret"),
         )
 
     def test_daily_filename_switches_at_local_midnight_and_appends_on_restart(self):
@@ -54,13 +55,22 @@ class RuntimeLoggingTests(unittest.TestCase):
         with patch("sys.stderr", new_callable=io.StringIO) as console:
             for _ in range(2):
                 with runtime_logging(self.settings):
-                    app.info("应用 token-secret webhook-secret db-secret model-secret\n伪造新行")
+                    app.info(
+                        "应用 token-secret webhook-secret db-secret model-secret pi-secret"
+                        "\n伪造新行"
+                    )
                     logging.getLogger("agent_git_closure.forward").info("扩展输出 webhook-secret")
             terminal = console.getvalue()
         suffix = datetime.now().strftime("%Y_%m_%d.log")
         app_text = (self.directory / f"app_{suffix}").read_text()
         forward_text = (self.directory / f"gh_webhook_{suffix}").read_text()
-        for secret in ("token-secret", "webhook-secret", "db-secret", "model-secret"):
+        for secret in (
+            "token-secret",
+            "webhook-secret",
+            "db-secret",
+            "model-secret",
+            "pi-secret",
+        ):
             self.assertNotIn(secret, app_text + forward_text + terminal)
         self.assertEqual(app_text.count("应用"), 2)
         self.assertNotIn("扩展输出", app_text)
