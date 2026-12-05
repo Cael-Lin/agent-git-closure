@@ -27,6 +27,17 @@ class PreparedWorkspace:
     base_sha: str
 
 
+@dataclass(frozen=True)
+class CandidateCommit:
+    # 应用代码生成的候选提交；没有净改动时不产生新提交。
+    status: str
+    base_sha: str
+    head_sha: str
+    branch: str
+    changed_files: list[str]
+    commits: int
+
+
 def clone_url(repository: str) -> str:
     # github.com 仓库统一使用 HTTPS 克隆，凭据由 askpass 临时提供。
     return f"https://github.com/{repository}.git"
@@ -156,4 +167,103 @@ def prepare_workspace(
         allowed_root=tasks_root,
         branch=f"agc/task-{task_id}",
         remote_url=remote_url,
+    )
+
+
+def finalize_candidate(
+    repo: Path,
+    base_sha: str,
+    expected_branch: str,
+    message: str,
+) -> CandidateCommit:
+    # 校验分支和基线祖先后提交工作区改动，最终 HEAD 作为候选提交。
+    repo = repo.resolve()
+    if not repo.is_dir():
+        raise ExecutionError(f"工作区不存在或不是目录：{repo}")
+    if not base_sha.strip():
+        raise ExecutionError("候选提交的基线 SHA 不能为空")
+    if not expected_branch.strip():
+        raise ExecutionError("候选提交的预期分支不能为空")
+    if not message.strip():
+        raise ExecutionError("候选提交说明不能为空")
+
+    def git(*args: str) -> CommandResult:
+        # 在候选工作区执行 git，并把失败转换成可读错误。
+        result = run_command(["git", *args], timeout=GIT_TIMEOUT_SECONDS, cwd=repo)
+        if result.timed_out:
+            raise ExecutionError(f"git {args[0]} 超时：{output_tail(result)}")
+        return result
+
+    branch = git("symbolic-ref", "--short", "HEAD")
+    current_branch = branch.output.strip()
+    if branch.exit_code != 0 or current_branch != expected_branch:
+        actual = current_branch or "未知分支"
+        raise ExecutionError(f"工作区分支已被切换：期望 {expected_branch}，实际 {actual}")
+
+    ancestor = git("merge-base", "--is-ancestor", base_sha, "HEAD")
+    if ancestor.exit_code != 0:
+        raise ExecutionError("基线提交不是当前 HEAD 的祖先，工作区历史可能被改写")
+
+    added = git("add", "-A")
+    if added.exit_code != 0:
+        raise ExecutionError(f"git add 失败：{output_tail(added)}")
+
+    staged = git("diff", "--cached", "--quiet")
+    if staged.exit_code not in (0, 1):
+        raise ExecutionError(f"git diff 失败：{output_tail(staged)}")
+    if staged.exit_code == 1:
+        committed = git(
+            "-c",
+            "user.name=agent-git-closure",
+            "-c",
+            "user.email=agc@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--no-verify",
+            "-m",
+            message,
+        )
+        if committed.exit_code != 0:
+            raise ExecutionError(f"生成候选提交失败：{output_tail(committed)}")
+
+    head = git("rev-parse", "HEAD")
+    head_sha = head.output.strip()
+    if head.exit_code != 0 or not head_sha:
+        raise ExecutionError(f"读取候选提交失败：{output_tail(head)}")
+
+    branch_after = git("symbolic-ref", "--short", "HEAD")
+    if branch_after.exit_code != 0 or branch_after.output.strip() != expected_branch:
+        raise ExecutionError("生成候选提交后工作区分支发生变化")
+
+    ancestor_after = git("merge-base", "--is-ancestor", base_sha, head_sha)
+    if ancestor_after.exit_code != 0:
+        raise ExecutionError("生成候选提交后基线不再是 HEAD 的祖先")
+
+    changed = git("diff", "--quiet", base_sha, head_sha, "--")
+    if changed.exit_code not in (0, 1):
+        raise ExecutionError(f"比较候选提交失败：{output_tail(changed)}")
+    if changed.exit_code == 0:
+        return CandidateCommit(
+            status="no_changes",
+            base_sha=base_sha,
+            head_sha=head_sha,
+            branch=expected_branch,
+            changed_files=[],
+            commits=0,
+        )
+
+    files = git("diff", "--name-only", base_sha, head_sha)
+    if files.exit_code != 0:
+        raise ExecutionError(f"读取变更文件失败：{output_tail(files)}")
+    count = git("rev-list", "--count", f"{base_sha}..{head_sha}")
+    if count.exit_code != 0:
+        raise ExecutionError(f"读取候选提交数量失败：{output_tail(count)}")
+    return CandidateCommit(
+        status="committed",
+        base_sha=base_sha,
+        head_sha=head_sha,
+        branch=expected_branch,
+        changed_files=sorted(line for line in files.output.splitlines() if line),
+        commits=int(count.output.strip() or 0),
     )

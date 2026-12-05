@@ -4,15 +4,15 @@
 
 ## 1. 项目现状与固定方向
 
-项目使用 Python 3.12、uv、Agno、Pydantic Settings、Psycopg 3 binary 包和 Ruff。当前提供 CLI、配置检查、无工具的 Agent 示例、github.com issue 全量与增量同步、`issues/opened`、`edited`、`closed`、`reopened` webhook 接收和 PostgreSQL 快照存储，以及人工创建任务后的容器基线执行：指定镜像和检查命令，在专属工作区检出默认分支并在容器内运行，保存日志与报告。本地由官方 `gh-webhook` 扩展保持 WebSocket 连接并转发到 HTTP 接收器；服务启动和收到新事件时后台补拉，不运行定时轮询。判断 Agent、结构化判断结果和判断阶段编排已在服务内部实现，信息不足时转人工且不启动容器，但尚未接入 `tasks run` 和任务创建；开发执行器、独立评审、自动任务调度及 PR/MR 发布仍属于规划，不能写成已具备的能力。
+项目使用 Python 3.12、uv、Agno、Pydantic Settings、Psycopg 3 binary 包和 Ruff。当前提供 CLI、配置检查、无工具的 Agent 示例、github.com issue 全量与增量同步、`issues/opened`、`edited`、`closed`、`reopened` webhook 接收和 PostgreSQL 快照存储，以及人工创建任务后的容器基线执行：指定镜像和检查命令，在专属工作区检出默认分支并在容器内运行，保存日志与报告。本地由官方 `gh-webhook` 扩展保持 WebSocket 连接并转发到 HTTP 接收器；服务启动和收到新事件时后台补拉，不运行定时轮询。判断、准备和开发阶段的编排已在服务内部实现：判断信息不足时转人工且不启动容器，判断通过后在任务专属工作区和容器内调用 pi 开发执行器并生成候选提交，成功后停在 `testing`，但尚未接入 CLI。复现、测试执行、独立评审、自动任务调度及 PR/MR 发布仍属于规划，不能写成已具备的能力。
 
 - 目标是管理多个 GitHub/GitLab 仓库，在隔离环境中完成复现、修复、测试和评审，交付 draft PR/MR。
-- 当前快照、delivery 去重、同步请求、独立同步进度和基线任务使用本地 PostgreSQL，宿主机默认地址为 `127.0.0.1:5432`，默认数据库为 `agent_git_closure`。表结构通过 `db migrate` 显式应用版本 SQL，业务启动不建表。表、迁移记录表、索引及约束统一使用 `agc_` 前缀。`001_issue_store.sql` 创建初始结构，`002_business_ids.sql` 为四张业务表增加自增 `id` 主键，原有业务联合键保留为唯一约束，现有联合外键继续有效；`003_tasks.sql` 增加 `agc_tasks`，活动任务通过部分唯一索引去重；`004_executor_flow.sql` 增加任务流程、配置快照、轮次、费用和发布字段，以及 `agc_task_rounds`、`agc_agent_runs`、`agc_task_checks`，活动任务索引改为排除四个终态；迁移记录表仍以 `version` 为主键。升级保留已有快照、delivery、同步进度和基线任务，不提供 SQLite 导入。后续持久化继续使用 PostgreSQL。三角色流程已有表结构、`db/run_store.py`、`TaskStore` 的 agent 状态操作和 `agents/triage.py`、`services/task_flow.py` 的判断阶段；判断阶段尚未接入 CLI，开发、评审尚未接入。
+- 当前快照、delivery 去重、同步请求、独立同步进度和基线任务使用本地 PostgreSQL，宿主机默认地址为 `127.0.0.1:5432`，默认数据库为 `agent_git_closure`。表结构通过 `db migrate` 显式应用版本 SQL，业务启动不建表。表、迁移记录表、索引及约束统一使用 `agc_` 前缀。`001_issue_store.sql` 创建初始结构，`002_business_ids.sql` 为四张业务表增加自增 `id` 主键，原有业务联合键保留为唯一约束，现有联合外键继续有效；`003_tasks.sql` 增加 `agc_tasks`，活动任务通过部分唯一索引去重；`004_executor_flow.sql` 增加任务流程、配置快照、轮次、费用和发布字段，以及 `agc_task_rounds`、`agc_agent_runs`、`agc_task_checks`，活动任务索引改为排除四个终态；迁移记录表仍以 `version` 为主键。升级保留已有快照、delivery、同步进度和基线任务，不提供 SQLite 导入。后续持久化继续使用 PostgreSQL。三角色流程已有表结构、`db/run_store.py`、`TaskStore` 的 agent 状态操作，以及 `agents/triage.py`、`services/task_flow.py`、`services/task_development.py` 和 `execution/pi.py` 中的判断与开发阶段；判断和开发尚未接入 CLI，复现、测试、评审和发布尚未接入。
 - `issues sync` 支持重复 `--repo` 和 `--full`。首次按 `state=all` 全量拉取并过滤 PR；增量使用上次完整成功扫描的开始时间，默认重叠 120 秒，由 `AGC_ISSUE_SYNC_OVERLAP_SECONDS` 配置。同步进度不能从快照最大更新时间推断；全部分页成功后才推进。
 - `serve` 启动和每个新的有效 webhook 都持久化同步请求，后台按仓库合并补拉。Webhook 的快照、delivery 和请求同事务提交后返回 202，HTTP 回调不执行补拉。失败保留旧进度和请求，等待新事件、重启或手动重试；没有后续事件时不能保证自动补齐漏收快照。
 - `tasks create/run/list/show` 是人工基线入口。`create` 只为已同步的 issue 建任务，冻结镜像、检查命令和单条超时；同一 issue 同时只允许一个活动任务。`run` 在宿主机检出默认分支、记录基线与任务分支，再把工作区挂进任务专属容器逐条执行检查；Docker、检出或容器不可用时明确失败，不在宿主机补跑。单条检查超时由 `AGC_TASK_CHECK_TIMEOUT_SECONDS` 配置，默认 900 秒。该流程不调用模型、不修改代码，也不创建 PR/MR。
-- `pi probe --repo owner/repo --issue N [--check-only]` 是首个执行器接入前的临时验证入口，不属于任务状态机。它读取已同步 issue，在 `.agc/probes/<id>/` 留 prompt、pi 事件、diff 和报告，不写 `agc_tasks`，不提交或推送。`--check-only` 只检查镜像、容器工具和网关连通性；完整模式会发起一次真实模型运行，运行中可能有多轮模型请求。网关地址、供应商、模型、镜像、超时和可选网关 key 由 `AGC_PI_*` 配置；真实上游密钥留在网关，不进入仓库或容器。验证通过只说明 pi 能在隔离容器中改代码，不能写成开发执行器已接入；选型理由和边界见 [ADR-0007](docs/adr/0007-首个执行器选pi.md)。
-- 一个 issue 的目标流程固定为三个模型角色：判断 Agent、开发执行器、评审 Agent。三者串行，同一任务同一时刻只有一个开发执行器修改工作区；Agno Workflow 和应用代码负责状态、预算、测试门禁与发布，不算智能体。判断负责可处理性、缺失信息和验收条件，开发执行器负责候选提交，评审必须使用独立上下文，不能由开发会话自审自过。当前已有基线任务、临时 `pi probe`，以及服务内部的判断阶段：`agents/triage.py` 负责结构化结果，`services/task_flow.py` 负责领取、调用、重试和收尾，未接入 CLI；判断阶段复用 `AGC_PI_BASE_URL` 与 `AGC_PI_API_KEY`，可用 `AGC_TRIAGE_*` 覆盖模型、超时、重试和宿主机可达的网关地址；开发执行器、评审和准备容器仍属规划，不能写成已有能力。方案见 [三角色执行方案](docs/plans/三角色执行方案.md)，决定见 [ADR-0008](docs/adr/0008-三个模型角色.md)。
+- `pi probe --repo owner/repo --issue N [--check-only]` 是独立于任务状态机的临时验证入口。它读取已同步 issue，在 `.agc/probes/<id>/` 留 prompt、pi 事件、diff 和报告，不写 `agc_tasks`，不提交或推送。`--check-only` 只检查镜像、容器工具和网关连通性；完整模式会发起一次真实模型运行，运行中可能有多轮模型请求。网关地址、供应商、模型、镜像、超时和可选网关 key 由 `AGC_PI_*` 配置；真实上游密钥留在网关，不进入仓库或容器。`pi probe` 仍使用独立编排，验证结果只说明 pi 能在隔离容器中改代码；正式开发阶段已通过 `PiExecutor` 复用镜像、预检和事件解析，但尚未做真实端到端运行；选型理由和边界见 [ADR-0007](docs/adr/0007-首个执行器选pi.md)。
+- 一个 issue 的目标流程固定为三个模型角色：判断 Agent、开发执行器、评审 Agent。三者串行，同一任务同一时刻只有一个开发执行器修改工作区；Agno Workflow 和应用代码负责状态、预算、测试门禁与发布，不算智能体。判断负责可处理性、缺失信息和验收条件，开发执行器负责候选提交，评审必须使用独立上下文，不能由开发会话自审自过。当前已有基线任务、临时 `pi probe`，以及服务内部的判断和开发阶段：`agents/triage.py` 负责结构化判断结果，`services/task_flow.py` 负责领取、判断、预算和最终报告，`services/task_development.py` 负责准备工作区、开始轮次、调用执行器、生成候选提交和收尾，`execution/pi.py` 提供首个 `PiExecutor` 适配器；以上均未接入 CLI。判断阶段复用 `AGC_PI_BASE_URL` 与 `AGC_PI_API_KEY`，可用 `AGC_TRIAGE_*` 覆盖模型、超时、重试和宿主机可达的网关地址；测试执行、评审和发布仍属规划，不能写成已有能力。方案见 [三角色执行方案](docs/plans/三角色执行方案.md)，决定见 [ADR-0008](docs/adr/0008-三个模型角色.md)。
 - `issues forward --repo owner/repo [--port 8000]` 读取同一份 `.env` 的 secret，启动官方 `gh webhook forward` 并收集标准输出和错误输出；每次只转发一个仓库，仅配置数组恰有一个仓库时可省略 `--repo`。退出时转交子进程退出码，Ctrl+C 只清理自己创建的子进程。
 - 运行日志使用标准库 `logging`，默认写入工作目录下的 `logs/`，可由 `AGC_LOG_DIRECTORY` 修改。应用与转发分别追加到 `app_yyyy_mm_dd.log`、`gh_webhook_yyyy_mm_dd.log`，逐条按本地日期选择文件，保留旧日志，同时输出到 stderr；已配置密钥必须脱敏。原始 `gh webhook forward` 不自动写入项目日志，带 `--url` 时成功事件静默，逐事件结果查看应用日志。已有进程需由用户重启才能加载日志实现，不擅自操作运行中的服务或转发进程。
 - Agno 负责模型推理和工作流组合；应用代码负责状态转换、任务领取、预算、容器管理、恢复和发布条件。
@@ -60,7 +60,7 @@
 - 重要原因可以就近说明，例如“快照与 delivery 去重记录一起提交，避免失败后无法重投”。长篇方案比较放在技术文档中。
 - 修改方法行为时一起检查注释，不能保留与当前实现不符的说明。普通功能开发只处理相关注释，不顺手清理全仓。
 - 所有人工描述，包括代码注释、docstring、文档、CLI 帮助和交付说明，都使用自然、直接的中文。代码标识符、命令、路径和正式产品名保留原文。
-- 编写或审改描述时，必须使用 `shuorenhua` 或同类大白话技能辅助复核；技能不可用时说明限制，并按同样标准人工检查。文档可配合 `project-doc-writing`，注释可配合 `project-comment-format`。技能用于改善表达，不能改变事实、限制和责任归属，也不能省略必要的技术细节。
+- 编写或审改描述时，必须使用 `shuorenhua` 或同类大白话技能辅助复核；技能不可用时说明限制，并按同样标准人工检查。文档可通过 `magpie-skills` 使用 `code-and-plan-writing`，注释可配合 `project-comment-format`。技能用于改善表达，不能改变事实、限制和责任归属，也不能省略必要的技术细节。
 
 ## 5. PostgreSQL 与数据一致性
 
@@ -138,13 +138,15 @@ uv run agent-git-closure doctor
 | `src/agent_git_closure/db/migrations/` | 随包分发的版本 SQL |
 | `src/agent_git_closure/db/issue_store.py` | PostgreSQL 快照、delivery、同步请求与独立进度 |
 | `src/agent_git_closure/db/task_store.py` | 任务创建、活动任务唯一性、租约领取、agent 状态、恢复与取消 |
-| `src/agent_git_closure/db/run_store.py` | 轮次、角色调用和检查证据的读写；三角色流程尚未接入 |
+| `src/agent_git_closure/db/run_store.py` | 轮次、角色调用、检查证据和候选提交的读写；测试与评审尚未接入 |
 | `src/agent_git_closure/services/task_run.py` | 创建任务、检出、容器检查、报告与状态收尾 |
-| `src/agent_git_closure/services/task_flow.py` | agent 任务判断阶段：领取、判断调用、重试、预算、取消与报告；尚未接入 CLI |
-| `src/agent_git_closure/execution/workspace.py` | 宿主机克隆、默认分支、任务分支与基线提交 |
-| `src/agent_git_closure/execution/container.py` | Docker 可用性检查、遗留容器清理、任务容器启动、逐条执行与删除 |
+| `src/agent_git_closure/services/task_flow.py` | agent 任务总顺序：领取、判断、预算、准备与开发调度、取消与报告；尚未接入 CLI |
+| `src/agent_git_closure/services/task_development.py` | 准备任务工作区、开始轮次、调用开发执行器、生成候选提交与收尾 |
+| `src/agent_git_closure/execution/workspace.py` | 宿主机克隆、默认分支、任务分支、基线提交与候选提交 |
+| `src/agent_git_closure/execution/container.py` | Docker 可用性检查、镜像检查、遗留容器清理、任务容器启动、逐条执行与删除 |
 | `src/agent_git_closure/execution/process.py` | 子进程超时、输出收集和敏感值脱敏 |
-| `src/agent_git_closure/execution/pi.py` | pi 提示词与模型配置生成、事件解析、diff 收集和脱敏纯函数 |
+| `src/agent_git_closure/execution/executor.py` | 执行器配置、请求/结果结构、适配器协议与开发提示词 |
+| `src/agent_git_closure/execution/pi.py` | pi 配置与事件解析、预检、连通性检查、`PiExecutor` 容器执行和 diff 收集 |
 | `src/agent_git_closure/services/pi_probe.py` | 临时 pi 验证：读取 issue、检出、容器执行、产物与报告 |
 | `docker/pi.Dockerfile` | pi 1.7.0 验证镜像，含 Node、ripgrep、fd 和 timeout |
 | `tests/` | 接入、存储与任务执行行为的自动化测试；`tests/support.py` 提供共用样例和隔离数据库基类 |

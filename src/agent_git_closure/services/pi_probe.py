@@ -1,12 +1,9 @@
 import json
 import logging
-import platform
 import re
-import shlex
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 from uuid import uuid4
 
 from agent_git_closure.app.settings import Settings
@@ -15,57 +12,32 @@ from agent_git_closure.execution.container import (
     Mount,
     TaskContainer,
     cleanup_stale_containers,
+    inspect_image,
 )
 from agent_git_closure.execution.errors import ExecutionError
 from agent_git_closure.execution.pi import (
     GATEWAY_KEY_ENV,
     PI_AGENT_DIR,
+    PI_HOST_TIMEOUT_BUFFER_SECONDS,
     PI_PROMPT_PATH,
-    PI_VERSION,
     build_pi_argv,
     build_pi_models,
     build_pi_prompt,
+    check_pi_connectivity,
     collect_changes,
     parse_pi_events,
+    pi_add_hosts,
     redact_files,
     redact_text,
+    run_pi_preflight,
     write_pi_models,
 )
-from agent_git_closure.execution.process import output_tail, run_command
 from agent_git_closure.execution.workspace import PreparedWorkspace, prepare_checkout
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_WORKSPACE_ROOT = Path(".agc")
 PROBE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-DOCKER_PROBE_TIMEOUT_SECONDS = 15
-PREFLIGHT_TIMEOUT_SECONDS = 30
-CONNECTIVITY_TIMEOUT_SECONDS = 30
-PI_HOST_TIMEOUT_BUFFER_SECONDS = 30
-PREFLIGHT_COMMAND = (
-    "set -e\n"
-    "printf 'node='; node --version\n"
-    "printf 'pi='; pi --version\n"
-    "printf 'rg='; rg --version | head -n 1\n"
-    "printf 'fdfind='; fdfind --version\n"
-    "printf 'timeout='; timeout --version | head -n 1\n"
-)
-CONNECTIVITY_SCRIPT = """
-const base = process.argv[1];
-const key = process.env.MAGPIE_GATEWAY_KEY;
-const headers = key ? { Authorization: `Bearer ${key}` } : {};
-fetch(base + "/models", { headers })
-  .then(async (response) => {
-    console.log("HTTP_STATUS=" + response.status);
-    const text = await response.text();
-    console.log(text.slice(0, 500));
-    process.exit(response.ok ? 0 : 1);
-  })
-  .catch((error) => {
-    console.error("FETCH_ERROR=" + error.message);
-    process.exit(2);
-  });
-"""
 
 
 def _generate_probe_id() -> str:
@@ -79,64 +51,6 @@ def _validate_probe_id(probe_id: str) -> str:
     if not PROBE_ID_PATTERN.fullmatch(value):
         raise ExecutionError("probe id 只能包含字母、数字、下划线、点和短横线，且不能以符号开头")
     return value
-
-
-def _inspect_image(image: str) -> str:
-    # 镜像必须已存在，避免每次验证隐式拉取或重新安装 pi。
-    result = run_command(
-        ["docker", "image", "inspect", image, "--format", "{{.Id}}"],
-        timeout=DOCKER_PROBE_TIMEOUT_SECONDS,
-    )
-    if result.timed_out or result.exit_code != 0:
-        raise ExecutionError(
-            f"镜像 {image} 不存在或 Docker 不可用；请先构建 agc-pi 镜像：{output_tail(result)}"
-        )
-    image_id = result.output.strip()
-    if not image_id:
-        raise ExecutionError(f"无法读取镜像 {image} 的 ID")
-    return image_id
-
-
-def _run_preflight(container: TaskContainer, log_path: Path) -> dict[str, str]:
-    # 在容器内确认 Node、pi、ripgrep、fd 和 timeout 都存在且版本可用。
-    result = container.exec(PREFLIGHT_COMMAND, PREFLIGHT_TIMEOUT_SECONDS, log_path)
-    if result.timed_out or result.exit_code != 0:
-        raise ExecutionError(f"容器预检失败：{output_tail(result)}")
-    versions: dict[str, str] = {}
-    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if "=" not in line:
-            continue
-        name, value = line.split("=", 1)
-        if name in {"node", "pi", "rg", "fdfind", "timeout"}:
-            versions[name] = value.strip()
-    missing = sorted({"node", "pi", "rg", "fdfind", "timeout"} - versions.keys())
-    if missing:
-        raise ExecutionError(f"容器预检缺少工具：{', '.join(missing)}")
-    if versions["pi"] != PI_VERSION:
-        raise ExecutionError(f"容器内 pi 版本是 {versions['pi']}，需要 {PI_VERSION}")
-    return versions
-
-
-def _check_connectivity(container: TaskContainer, base_url: str, log_path: Path) -> dict[str, Any]:
-    # 只请求模型列表确认网关可达和鉴权状态，不发送模型请求。
-    command = f"node -e {shlex.quote(CONNECTIVITY_SCRIPT)} {shlex.quote(base_url)}"
-    result = container.exec(command, CONNECTIVITY_TIMEOUT_SECONDS, log_path)
-    text = log_path.read_text(encoding="utf-8", errors="replace")
-    status = None
-    for line in text.splitlines():
-        match = re.fullmatch(r"HTTP_STATUS=(\d{3})", line.strip())
-        if match:
-            status = int(match.group(1))
-            break
-    if status in (401, 403):
-        raise ExecutionError(f"网关返回 {status}，请在 .env 配置 AGC_PI_API_KEY 后重试")
-    if status == 404:
-        raise ExecutionError("网关返回 404，请检查 AGC_PI_BASE_URL 是否包含正确的 /v1 路径")
-    if result.timed_out:
-        raise ExecutionError(f"网关连通性检查超时：{output_tail(result)}")
-    if result.exit_code != 0 or status != 200:
-        raise ExecutionError(f"网关连通性检查失败：{output_tail(result)}")
-    return {"status": status, "ok": True, "log_path": str(log_path)}
 
 
 def _empty_changes(workspace: PreparedWorkspace) -> dict[str, Any]:
@@ -224,12 +138,7 @@ def run_pi_probe(
     secrets = settings.secret_values()
     env = {GATEWAY_KEY_ENV: api_key} if api_key else None
     env_names = [GATEWAY_KEY_ENV] if api_key else []
-    add_hosts = []
-    if (
-        urlsplit(settings.pi_base_url).hostname == "host.docker.internal"
-        and platform.system() == "Linux"
-    ):
-        add_hosts.append("host.docker.internal:host-gateway")
+    add_hosts = pi_add_hosts(settings.pi_base_url)
 
     started_at = datetime.now(UTC)
     status = "failed"
@@ -267,7 +176,7 @@ def run_pi_probe(
         prompt_path.chmod(0o600)
         models_path = write_pi_models(agent_dir, build_pi_models(settings))
 
-        image_id = _inspect_image(image)
+        image_id = inspect_image(image)
         prepared = prepare_checkout(
             settings,
             repository,
@@ -287,8 +196,8 @@ def run_pi_probe(
             ],
             add_hosts=add_hosts,
         )
-        preflight = _run_preflight(container, preflight_path)
-        connectivity = _check_connectivity(container, settings.pi_base_url, connectivity_path)
+        preflight = run_pi_preflight(container, preflight_path)
+        connectivity = check_pi_connectivity(container, settings.pi_base_url, connectivity_path)
 
         if check_only:
             status = "checked"

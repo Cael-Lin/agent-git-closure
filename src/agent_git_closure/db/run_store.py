@@ -301,6 +301,23 @@ class RunStore:
                 raise DatabaseError(f"轮次 {round_id} 不存在或已结束")
         return TaskRound.from_row(row)
 
+    def record_candidate(self, round_id: int, candidate_sha: str) -> TaskRound:
+        # 开发结束后在同一事务里写入候选提交并推进到 testing，避免只写一半。
+        if not candidate_sha.strip():
+            raise ValueError("候选提交 SHA 不能为空")
+        with self.connect() as connection:
+            row = connection.execute(
+                """UPDATE agc_task_rounds
+                      SET status='testing', candidate_sha=%s
+                    WHERE id=%s AND status='coding'
+                    RETURNING id, task_id, round_number, trigger, status, base_sha,
+                              candidate_sha, started_at, finished_at, error""",
+                (candidate_sha, round_id),
+            ).fetchone()
+        if row is None:
+            raise DatabaseError(f"轮次 {round_id} 不存在或不在 coding 状态")
+        return TaskRound.from_row(row)
+
     def finish_round(
         self,
         round_id: int,

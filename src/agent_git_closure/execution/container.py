@@ -70,6 +70,22 @@ def cleanup_stale_containers(identity: int | str, *, kind: str = "task") -> None
         raise ExecutionError(f"删除遗留{_kind_name(kind)}容器失败：{output_tail(removed)}")
 
 
+def inspect_image(image: str) -> str:
+    # 镜像必须已经存在，避免任务执行时隐式拉取或重新安装执行器。
+    result = run_command(
+        ["docker", "image", "inspect", image, "--format", "{{.Id}}"],
+        timeout=DOCKER_PROBE_TIMEOUT_SECONDS,
+    )
+    if result.timed_out or result.exit_code != 0:
+        raise ExecutionError(
+            f"镜像 {image} 不存在或 Docker 不可用；请先构建 agc-pi 镜像：{output_tail(result)}"
+        )
+    image_id = result.output.strip()
+    if not image_id:
+        raise ExecutionError(f"无法读取镜像 {image} 的 ID")
+    return image_id
+
+
 class TaskContainer:
     # 管理一个专属容器：启动常驻进程、执行命令、结束时强制删除。
 

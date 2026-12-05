@@ -89,6 +89,16 @@ class RunStoreTests(PostgresTestCase):
         with self.assertRaisesRegex(DatabaseError, "已结束"):
             self.runs.finish_round(round_item.id, "failed")
 
+    def test_record_candidate_advances_only_coding_round(self):
+        # 记录候选提交和进入 testing 在同一个更新里完成，重复调用被拒绝。
+        round_item = self.runs.start_round(self.task.id, "initial", "a" * 40)
+        recorded = self.runs.record_candidate(round_item.id, "b" * 40)
+        self.assertEqual(recorded.status, "testing")
+        self.assertEqual(recorded.candidate_sha, "b" * 40)
+        self.assertEqual(self.runs.active_round(self.task.id).id, round_item.id)
+        with self.assertRaisesRegex(DatabaseError, "不在 coding 状态"):
+            self.runs.record_candidate(round_item.id, "c" * 40)
+
     def test_agent_runs_track_attempts_usage_and_cost(self):
         # 同一角色只允许一个运行中的调用，费用在结束时累加到任务。
         run_item = self.runs.start_agent_run(

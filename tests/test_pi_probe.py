@@ -141,8 +141,8 @@ class PiProbeTests(unittest.TestCase):
                 container_factory,
             ),
             patch(
-                "agent_git_closure.services.pi_probe.run_command",
-                return_value=CommandResult(0, "sha256:image-id"),
+                "agent_git_closure.services.pi_probe.inspect_image",
+                return_value="sha256:image-id",
             ),
             patch("agent_git_closure.services.pi_probe.collect_changes", collection),
         ):
